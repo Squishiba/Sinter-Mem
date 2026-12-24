@@ -85,17 +85,21 @@ Empirical sweeps across **Qwen4**, **Gemma 4**, and **Ministral 3** show a clean
 
 For query $q$, context KV $(K_{\text{ctx}}, V_{\text{ctx}})$, and memory bank $(K_{\text{mem}}, V_{\text{mem}})$ with additive natural-log row bias $g$:
 
-$$\begin{aligned}
+```math
+\begin{aligned}
 \ell_{\text{ctx}} &= \operatorname{logsumexp}(s \cdot q K_{\text{ctx}}^\top), &
 O_{\text{ctx}} &= \operatorname{softmax}(s \cdot q K_{\text{ctx}}^\top) V_{\text{ctx}} \\
 \ell_{\text{mem}} &= \operatorname{logsumexp}(s \cdot q K_{\text{mem}}^\top + g), &
 O_{\text{mem}} &= \operatorname{softmax}(s \cdot q K_{\text{mem}}^\top + g) V_{\text{mem}}
-\end{aligned}$$
+\end{aligned}
+```
 
-$$m = \max(\ell_{\text{ctx}}, \ell_{\text{mem}}), \quad
+```math
+m = \max(\ell_{\text{ctx}}, \ell_{\text{mem}}), \quad
 w_{\text{ctx}} = e^{\ell_{\text{ctx}} - m}, \quad
 w_{\text{mem}} = e^{\ell_{\text{mem}} - m}, \quad
-O_{\text{out}} = \frac{w_{\text{ctx}} O_{\text{ctx}} + w_{\text{mem}} O_{\text{mem}}}{w_{\text{ctx}} + w_{\text{mem}}}$$
+O_{\text{out}} = \frac{w_{\text{ctx}} O_{\text{ctx}} + w_{\text{mem}} O_{\text{mem}}}{w_{\text{ctx}} + w_{\text{mem}}}
+```
 
 When a lesson is gated off ($g = -\infty$), $\ell_{\text{mem}} = -\infty$ and the merge kernel performs **zero writes** ($O_{\text{out}} \equiv O_{\text{ctx}}$, bit-exact).
 
@@ -135,6 +139,8 @@ Sinter separates **metadata & audit state** from **bulk tensor blobs** via a tin
 
 ---
 
+## OpenAI-Compatible Proxy & `llama.cpp` Integration
+
 - **Drop-in OpenAI proxy (`sinter-proxy`):** Zero-dependency stdlib proxy (`universal_attn_memory/proxy.py`) sitting in front of any vLLM, SGLang, Ollama, or `llama-server` endpoint with WAL `SQLiteLessonStore`, `X-Sinter-Project` scoping, `vllm_xargs.attn_memory` + Bus AGC, SSE streaming passthrough, and optional `[Verified Memory]` / `[Standing Rules]` fallback.
 - **Concrete `llama.cpp` guide:** See [`docs/llamacpp_integration.md`](docs/llamacpp_integration.md) for the exact C99 integration sketch with [`c/sinter_ggml.h`](c/sinter_ggml.h).
 
@@ -166,7 +172,7 @@ Sinter separates **metadata & audit state** from **bulk tensor blobs** via a tin
 ## Running Tests & Examples
 
 ```bash
-# Run all 13 CPU + C99 parity test suites (zero GPU required)
+# Run all 14 CPU + C99 parity test suites (zero GPU required)
 for t in tests/test_*.py; do
   CUDA_VISIBLE_DEVICES="" HIP_VISIBLE_DEVICES="" ROCR_VISIBLE_DEVICES="" python3 "$t" || exit 1
 done
