@@ -1,0 +1,10 @@
+include LICENSE
+include README.md
+include SINTER_OVERVIEW.md
+include CHANGELOG.md
+include CONTRIBUTING.md
+include c/sinter_ggml.h
+include c/test_sinter_ggml.c
+recursive-include docs *
+recursive-include examples *
+recursive-include demo *.py *.html *.png *.webp

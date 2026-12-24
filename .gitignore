@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+build/
+dist/
+*.egg-info/
+*.whl
+
+# Compiled C / native artifacts
+*.so
+*.o
+*.out
+
+# Generated Sinter / model binaries
+*.sinter.bin
+*.ball.pt
+calibration.json
+
+# OS / editor
+.DS_Store
+*.swp
