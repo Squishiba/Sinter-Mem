@@ -148,3 +148,51 @@ Verified cross-language parity under `gcc -O2 -Wall -Wextra -Werror -std=c99 -lm
 - **`SQLiteLessonStore` (`sinter.db`):** WAL-mode stdlib `sqlite3` with indexed `lessons`, append-only `lifecycle_events`, `compiled_artifacts` (external `.sinter.bin`/`.pt` path & SHA-256 pointers — zero bulk tensor blobs in SQLite!), and FTS5 search with automatic `LIKE` fallback.
 - **`JsonlLessonStore` (`lessons.jsonl`):** Identical protocol over a portable, git-friendly flat file using atomic temp-file replacement.
 - **Seamless lifecycle & CLI wiring:** `MemoryLifecycleManager(store=...)` automatically loads and persists state transitions and audit events; `sinter-mint` adds `--db`, `--mode import-jsonl`, and `--mode export-jsonl`.
+
+
+---
+
+## 7. Exact Online LSE Equivalence
+
+For query $q$, context KV $(K_{\text{ctx}}, V_{\text{ctx}})$, and memory bank $(K_{\text{mem}}, V_{\text{mem}})$ with additive natural-log row bias $g$:
+
+```math
+\begin{aligned}
+\ell_{\text{ctx}} &= \mathrm{logsumexp}(s \cdot q K_{\text{ctx}}^\top), &
+O_{\text{ctx}} &= \mathrm{softmax}(s \cdot q K_{\text{ctx}}^\top) V_{\text{ctx}} \\
+\ell_{\text{mem}} &= \mathrm{logsumexp}(s \cdot q K_{\text{mem}}^\top + g), &
+O_{\text{mem}} &= \mathrm{softmax}(s \cdot q K_{\text{mem}}^\top + g) V_{\text{mem}}
+\end{aligned}
+```
+
+```math
+m = \max(\ell_{\text{ctx}}, \ell_{\text{mem}}), \quad
+w_{\text{ctx}} = e^{\ell_{\text{ctx}} - m}, \quad
+w_{\text{mem}} = e^{\ell_{\text{mem}} - m}, \quad
+O_{\text{out}} = \frac{w_{\text{ctx}} O_{\text{ctx}} + w_{\text{mem}} O_{\text{mem}}}{w_{\text{ctx}} + w_{\text{mem}}}
+```
+
+When a lesson is gated off ($g = -\infty$), $\ell_{\text{mem}} = -\infty$ and the merge kernel performs **zero writes** ($O_{\text{out}} \equiv O_{\text{ctx}}$, bit-exact).
+
+---
+
+## 8. Module Reference
+
+| Module | Role |
+| --- | --- |
+| `universal_attn_memory/engine.py` | Top-level `SinterEngine` facade, `SinterServingAdapter`, `SinterTurnResult`, `.ball.pt` & `.sinter.bin` integration. |
+| `universal_attn_memory/store.py` | Storage-agnostic `LessonStore` protocol, WAL/FTS5 `SQLiteLessonStore`, `JsonlLessonStore`, `CompiledArtifactRef`. |
+| `universal_attn_memory/proxy.py` | Drop-in OpenAI-compatible HTTP proxy (`sinter-proxy`) with SSE streaming, project scoping, and `vllm_xargs.attn_memory`. |
+| `universal_attn_memory/lifecycle.py` | `MemoryLifecycleManager`, Project Tags + Smart Timer Fade, pushback self-healing, pinned protection, conflict detection, tombstones & pruning. |
+| `universal_attn_memory/adapters/hf_transformers.py` | Pure-PyTorch / HuggingFace `attach_hf_model`, `calibrate_hf_model`, `project_residual_rows_for_hf_layer`. |
+| `universal_attn_memory/adapters/vllm_sglang.py` | `VLLMSGLangSinterAdapter` + integration snippets for upstream vLLM & SGLang. |
+| `universal_attn_memory/sinter_bin.py` & `c/sinter_ggml.h` | Portable `SNTR` v1 binary format (CRC32) and header-only C99/C++17 runtime for `llama.cpp` / `ggml`. |
+| `universal_attn_memory/scalable_index.py` | `IVFMIPSLessonIndex` (`exact_prune` & `nprobe`), `extract_latest_turn_windows`, `ActiveSlotSinterRuntime`. |
+| `universal_attn_memory/dual_mode.py` | `classify_memory_type`, `ExactFactStore`, `DualModeMemoryRouter`. |
+| `universal_attn_memory/relevance_gate.py` | Independent O(1) `LayerHiddenRelevanceGate` (`vector` & MIL `window_max`). |
+| `universal_attn_memory/memory_ball.py` & `consolidator.py` | `MemoryBall`, Bus AGC, `AnalyticProjectionConsolidator` (Löwdin + router-nullspace), `SetTransformerConsolidator`. |
+| `universal_attn_memory/lesson_writer.py` | Zero-dreaming Perceiver `LessonWriterHead` (`1.65–2.88 ms` CPU). |
+| `universal_attn_memory/admission_head.py` & `auto_mint.py` | Stage-1 `LessonAdmissionHead` (`333 µs`) and Stage-2 async `AutoMintController`. |
+| `universal_attn_memory/compiler.py` & `mint_cli.py` | `LessonCompiler` (`lessons.jsonl` → `.ball.pt`), layer calibration, `sinter-mint` CLI. |
+| `universal_attn_memory/kernels.py` & `overlap.py` | Zero-spill `gfx908`/`gfx1030`/CUDA Triton kernels and `AuxStreamOverlapEngine`. |
+| `sinter/` | Clean public alias re-exporting the entire `universal_attn_memory` API. |
