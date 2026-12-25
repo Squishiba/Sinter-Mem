@@ -861,6 +861,45 @@
   .db-ev-detail { font-family: var(--mono); font-size: 11px; color: #202020; word-break: break-word; }
 
   /* =========================================================
+     WINDOWS 98 MULTI-USER VAULT LOGON DIALOG
+     ========================================================= */
+  .vault-user-bar { display: none; align-items: center; gap: 6px; }
+  .vault-user-bar.show { display: inline-flex; }
+  .vault-user-badge {
+    font-family: var(--mono); font-size: 12px; font-weight: bold;
+    padding: 4px 10px; background: #ffffff; color: #000080;
+    border-top: 1px solid #808080; border-left: 1px solid #808080;
+    border-right: 1px solid #ffffff; border-bottom: 1px solid #ffffff;
+    box-shadow: var(--sunken); white-space: nowrap;
+  }
+  .vault-overlay {
+    display: none; position: fixed; inset: 0; z-index: 9999;
+    background: rgba(0, 64, 64, 0.72);
+    align-items: center; justify-content: center; padding: 16px;
+  }
+  .vault-overlay.open { display: flex; }
+  .vault-dialog {
+    width: 100%; max-width: 460px;
+    background: var(--face); padding: 4px;
+    border-top: 2px solid #ffffff; border-left: 2px solid #ffffff;
+    border-right: 2px solid #000000; border-bottom: 2px solid #000000;
+    box-shadow: inset 1px 1px 0 #dfdfdf, inset -1px -1px 0 #808080, 6px 6px 0 rgba(0,0,0,0.35);
+  }
+  .vault-dialog-body {
+    display: flex; gap: 16px; align-items: flex-start;
+    padding: 18px 18px 14px 18px;
+  }
+  .vault-key-icon { width: 42px; height: 42px; flex-shrink: 0; image-rendering: pixelated; }
+  .vault-form-col { flex: 1; display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+  .vault-desc { font-size: 13.5px; color: #000000; line-height: 1.45; margin: 0; }
+  .vault-err {
+    display: none; padding: 6px 9px; font-size: 13px; font-weight: bold;
+    background: #ffe0e0; border: 1px solid #800000; color: #800000;
+  }
+  .vault-err.show { display: block; }
+  .vault-btn-row { display: flex; justify-content: flex-end; gap: 8px; padding: 0 18px 16px 18px; }
+
+  /* =========================================================
      MOBILE RESPONSIVE LAYOUT (<= 760px, fits 390px cleanly)
      ========================================================= */
   @media (max-width: 760px) {
@@ -925,6 +964,10 @@
     <header class="vista-bar">
       <div class="brand">
         <span class="conn-pill"><span class="orb amber" id="connOrb"></span><span id="connTxt">MOCK</span></span>
+        <div class="vault-user-bar" id="vaultUserBar">
+          <span class="vault-user-badge" id="vaultUserBadge">User: -</span>
+          <button type="button" class="aqua-btn xs rose" id="vaultLockBtn">Lock</button>
+        </div>
       </div>
 
       <div class="mode-switch-pill" role="group" aria-label="UI Detail Mode">
@@ -1521,6 +1564,40 @@
   </div>
 </div>
 
+<!-- Windows 98 Multi-User Vault Logon Dialog (hidden when multi_user=false) -->
+<div class="vault-overlay" id="vaultLogonOverlay" role="dialog" aria-modal="true" aria-labelledby="vaultLogonTitle">
+  <div class="vault-dialog">
+    <div class="win98-titlebar">
+      <div class="win98-title-left">
+        <h1 id="vaultLogonTitle">Sinter Vault Logon</h1>
+      </div>
+      <div class="win98-winbtns" aria-hidden="true">
+        <span class="win98-capbtn">?</span>
+      </div>
+    </div>
+    <form id="vaultLogonForm">
+      <div class="vault-dialog-body">
+        <svg class="vault-key-icon" viewBox="0 0 24 24" aria-hidden="true">
+          <rect x="2" y="2" width="20" height="20" fill="#c0c0c0" stroke="#000000" stroke-width="1"/>
+          <circle cx="8.5" cy="12" r="4" fill="#ffd700" stroke="#805000" stroke-width="1.5"/>
+          <circle cx="8.5" cy="12" r="1.4" fill="#c0c0c0"/>
+          <rect x="12.5" y="10.8" width="8" height="2.4" fill="#ffd700" stroke="#805000" stroke-width="0.9"/>
+          <rect x="17" y="13.2" width="1.6" height="2.6" fill="#ffd700" stroke="#805000" stroke-width="0.8"/>
+          <rect x="19.2" y="13.2" width="1.4" height="1.9" fill="#ffd700" stroke="#805000" stroke-width="0.8"/>
+        </svg>
+        <div class="vault-form-col">
+          <p class="vault-desc">Enter your Bearer vault token to unlock your private encrypted Sinter memory vault.</p>
+          <input type="password" class="db-input" id="vaultTokenInput" placeholder="sinter_<user>_..." autocomplete="current-password">
+          <div class="vault-err" id="vaultLogonErr">Invalid or disabled vault token.</div>
+        </div>
+      </div>
+      <div class="vault-btn-row">
+        <button type="submit" class="aqua-btn sky" id="vaultUnlockBtn">Unlock Vault</button>
+      </div>
+    </form>
+  </div>
+</div>
+
 <script>
 "use strict";
 
@@ -2046,13 +2123,170 @@ function appendTurn(data) {
   log.scrollTop = log.scrollHeight;
 }
 
+/* =========================================================
+   MULTI-USER VAULT AUTH & API FETCH HELPER
+   ========================================================= */
+let multiUserMode = false;
+let vaultToken = "";
+let vaultUserId = "";
+const VAULT_TOKEN_KEY = "sinter_vault_token";
+
+function _readSessionToken() {
+  try { return sessionStorage.getItem(VAULT_TOKEN_KEY) || ""; } catch (_) { return ""; }
+}
+function _writeSessionToken(tok) {
+  vaultToken = tok || "";
+  try {
+    if (vaultToken) sessionStorage.setItem(VAULT_TOKEN_KEY, vaultToken);
+    else sessionStorage.removeItem(VAULT_TOKEN_KEY);
+  } catch (_) {}
+}
+
+function clearVisibleVaultData() {
+  dbLessons = [];
+  dbProjects = [];
+  dbSelectedId = null;
+  if ($("dbListScroll")) $("dbListScroll").innerHTML = `<div class="db-empty">Vault locked.</div>`;
+  if ($("dbInspectorEmpty")) $("dbInspectorEmpty").style.display = "flex";
+  if ($("dbInspectorBody")) $("dbInspectorBody").style.display = "none";
+  if ($("dbProjPills")) $("dbProjPills").innerHTML = "";
+  if ($("dbEmptySummary")) $("dbEmptySummary").textContent = "Vault locked";
+  if ($("dbResultCount")) $("dbResultCount").textContent = "0 shown";
+  if ($("lessonRack")) $("lessonRack").innerHTML = "";
+}
+
+function showVaultLogon(errMsg) {
+  if (!multiUserMode) return;
+  if ($("vaultUserBar")) $("vaultUserBar").classList.remove("show");
+  if ($("vaultLogonOverlay")) $("vaultLogonOverlay").classList.add("open");
+  const errEl = $("vaultLogonErr");
+  if (errEl) {
+    if (errMsg) { errEl.textContent = errMsg; errEl.classList.add("show"); }
+    else { errEl.classList.remove("show"); }
+  }
+  if ($("vaultTokenInput")) $("vaultTokenInput").focus();
+}
+
+function setVaultUnlockedUI(uid) {
+  vaultUserId = uid || "";
+  if ($("vaultLogonOverlay")) $("vaultLogonOverlay").classList.remove("open");
+  if ($("vaultLogonErr")) $("vaultLogonErr").classList.remove("show");
+  if (multiUserMode && vaultUserId) {
+    $("vaultUserBadge").textContent = `User: ${vaultUserId}`;
+    $("vaultUserBar").classList.add("show");
+  } else {
+    $("vaultUserBar").classList.remove("show");
+  }
+}
+
+async function apiFetch(url, opts) {
+  const options = Object.assign({}, opts || {});
+  const headers = Object.assign({}, options.headers || {});
+  if (multiUserMode && vaultToken) {
+    headers["Authorization"] = `Bearer ${vaultToken}`;
+  }
+  options.headers = headers;
+  const res = await fetch(url, options);
+  if (res.status === 401 && multiUserMode) {
+    _writeSessionToken("");
+    vaultUserId = "";
+    clearVisibleVaultData();
+    showVaultLogon("Session locked or token invalid. Please unlock again.");
+  }
+  return res;
+}
+
+async function unlockVaultWithToken(tok) {
+  const clean = String(tok || "").trim();
+  if (!clean) {
+    showVaultLogon("Please enter your vault token.");
+    return false;
+  }
+  $("vaultUnlockBtn").disabled = true;
+  try {
+    const res = await fetch("/api/auth/unlock", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Authorization": `Bearer ${clean}`,
+      },
+      body: JSON.stringify({ token: clean }),
+    });
+    const d = await res.json();
+    if (!res.ok || !d.ok) {
+      _writeSessionToken("");
+      showVaultLogon("Invalid or disabled vault token.");
+      return false;
+    }
+    _writeSessionToken(clean);
+    setVaultUnlockedUI(d.user_id || "user");
+    $("vaultTokenInput").value = "";
+    await loadDbLessons();
+    return true;
+  } catch (err) {
+    showVaultLogon("Failed to unlock vault: " + err.message);
+    return false;
+  } finally {
+    $("vaultUnlockBtn").disabled = false;
+  }
+}
+
+$("vaultLogonForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  await unlockVaultWithToken($("vaultTokenInput").value);
+});
+
+$("vaultLockBtn").onclick = async () => {
+  const tok = vaultToken;
+  try {
+    if (tok) {
+      await fetch("/api/auth/lock", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Authorization": `Bearer ${tok}`,
+        },
+        body: JSON.stringify({}),
+      });
+    }
+  } catch (_) {}
+  _writeSessionToken("");
+  vaultUserId = "";
+  clearVisibleVaultData();
+  showVaultLogon("");
+};
+
+async function downloadWithAuth(url, filename) {
+  if (multiUserMode && vaultToken) {
+    const res = await apiFetch(url);
+    if (!res.ok) return false;
+    const blob = await res.blob();
+    const objUrl = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = objUrl;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(objUrl), 2000);
+    return true;
+  }
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  return true;
+}
+
 async function sendMsg() {
   const message = $("msgInput").value.trim();
   if (!message) return;
   $("sendBtn").disabled = true;
   $("runStepBtn").disabled = true;
   try {
-    const res = await fetch("/api/chat", {
+    const res = await apiFetch("/api/chat", {
       method: "POST",
       headers: {"Content-Type": "application/json"},
       body: JSON.stringify({ message, mode: currentMode, enable_auto_mint: $("autoMintToggle").checked }),
@@ -2075,21 +2309,21 @@ $("msgInput").addEventListener("keydown", (e) => {
 });
 
 async function toggleLesson(id, enabled) {
-  const r = await fetch("/api/toggle_lesson", { method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({lesson_id:id, enabled}) });
+  const r = await apiFetch("/api/toggle_lesson", { method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({lesson_id:id, enabled}) });
   renderState((await r.json()).state);
 }
 async function setGain(id, gain) {
-  const r = await fetch("/api/toggle_lesson", { method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({lesson_id:id, gain: parseFloat(gain)}) });
+  const r = await apiFetch("/api/toggle_lesson", { method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({lesson_id:id, gain: parseFloat(gain)}) });
   renderState((await r.json()).state);
 }
 async function deleteLesson(id) {
-  const r = await fetch("/api/toggle_lesson", { method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({lesson_id:id, delete:true}) });
+  const r = await apiFetch("/api/toggle_lesson", { method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({lesson_id:id, delete:true}) });
   renderState((await r.json()).state);
 }
 $("manualMintBtn").onclick = async () => {
   const rule = $("manualRule").value.trim();
   if (!rule) return;
-  const r = await fetch("/api/mint_manual", { method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({rule, applies_when: $("manualWhen").value.trim()}) });
+  const r = await apiFetch("/api/mint_manual", { method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({rule, applies_when: $("manualWhen").value.trim()}) });
   const d = await r.json();
   if (r.ok) { $("manualRule").value = ""; $("manualWhen").value = ""; renderState(d.state); }
 };
@@ -2210,7 +2444,7 @@ document.querySelectorAll("#dbSensPill .sens-btn").forEach((btn) => {
   btn.onclick = async () => {
     const preset = btn.dataset.sens;
     try {
-      const res = await fetch("/api/db/skill_sensitivity", {
+      const res = await apiFetch("/api/db/skill_sensitivity", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ preset }),
@@ -2331,7 +2565,7 @@ $("dbProjSaveBtn").onclick = async () => {
     payload.archive_threshold = Number.isFinite(fp) ? Math.max(0, Math.min(1, fp / 100)) : 0.15;
   }
   try {
-    const res = await fetch("/api/db/projects", {
+    const res = await apiFetch("/api/db/projects", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
@@ -2504,7 +2738,7 @@ function renderDbList() {
 
 async function loadDbEvents(lid) {
   try {
-    const r = await fetch(`/api/db/events?lesson_id=${encodeURIComponent(lid)}&limit=60`);
+    const r = await apiFetch(`/api/db/events?lesson_id=${encodeURIComponent(lid)}&limit=60`);
     const d = await r.json();
     const evs = (d && d.events) || [];
     $("dbInspEvCount").textContent = String(evs.length);
@@ -2619,7 +2853,7 @@ async function loadDbLessons() {
   if (dbTypeFilter !== "all") params.set("memory_type", dbTypeFilter);
   if (dbModelFilter === "compatible" && dbActiveModelId) params.set("model_fingerprint", dbActiveModelId);
   try {
-    const res = await fetch("/api/db/lessons?" + params.toString());
+    const res = await apiFetch("/api/db/lessons?" + params.toString());
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || "failed to query DB");
     dbLessons = data.lessons || [];
@@ -2669,7 +2903,7 @@ document.querySelectorAll("#dbStatusPills .db-pill").forEach((pill) => {
 async function runDbAction(action) {
   if (!dbSelectedId) return;
   try {
-    const res = await fetch("/api/db/action", {
+    const res = await apiFetch("/api/db/action", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ lesson_id: dbSelectedId, action }),
@@ -2729,7 +2963,7 @@ $("dbInspSaveBtn").onclick = async () => {
     payload.body = $("dbInspSkillBody").value;
   }
   try {
-    const res = await fetch("/api/db/upsert", {
+    const res = await apiFetch("/api/db/upsert", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
@@ -2744,22 +2978,18 @@ $("dbInspSaveBtn").onclick = async () => {
   }
 };
 
-$("dbInspExportSkillBtn").onclick = () => {
+$("dbInspExportSkillBtn").onclick = async () => {
   if (!dbSelectedId) return;
-  const a = document.createElement("a");
-  a.href = `/api/db/export_skill_md?id=${encodeURIComponent(dbSelectedId)}`;
-  a.download = `${dbSelectedId}.SKILL.md`;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  showDbToast(`✓ Exported ${dbSelectedId}.SKILL.md`, false);
+  if (await downloadWithAuth(`/api/db/export_skill_md?id=${encodeURIComponent(dbSelectedId)}`, `${dbSelectedId}.SKILL.md`)) {
+    showDbToast(`✓ Exported ${dbSelectedId}.SKILL.md`, false);
+  }
 };
 
 $("dbSkillImportBtn").onclick = async () => {
   const markdown = $("dbSkillMdInput").value.trim();
   if (!markdown) { showDbToast("Paste SKILL.md content first.", true); return; }
   try {
-    const res = await fetch("/api/db/import_skill_md", {
+    const res = await apiFetch("/api/db/import_skill_md", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -2784,7 +3014,7 @@ $("dbNewSubmit").onclick = async () => {
   const rule = $("dbNewRule").value.trim();
   if (!rule) { showDbToast("Enter rule or exact fact text first.", true); return; }
   try {
-    const res = await fetch("/api/db/upsert", {
+    const res = await apiFetch("/api/db/upsert", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -2824,7 +3054,7 @@ async function runDbPrune(dryRun) {
     payload.max_idle_days = days;
   }
   try {
-    const res = await fetch("/api/db/prune", {
+    const res = await apiFetch("/api/db/prune", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
@@ -2860,7 +3090,7 @@ $("dbImportSubmitBtn").onclick = async () => {
   const jsonl = $("dbImportText").value.trim();
   if (!jsonl) { showDbToast("Choose a JSONL file or paste lines first.", true); return; }
   try {
-    const res = await fetch("/api/db/import_jsonl", {
+    const res = await apiFetch("/api/db/import_jsonl", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ jsonl }),
@@ -2877,14 +3107,10 @@ $("dbImportSubmitBtn").onclick = async () => {
   }
 };
 
-$("dbBtnExport").onclick = () => {
-  const a = document.createElement("a");
-  a.href = "/api/db/export_jsonl";
-  a.download = "lessons.jsonl";
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  showDbToast("✓ Exported lessons.jsonl", false);
+$("dbBtnExport").onclick = async () => {
+  if (await downloadWithAuth("/api/db/export_jsonl", "lessons.jsonl")) {
+    showDbToast("✓ Exported lessons.jsonl", false);
+  }
 };
 
 /* Boot with URL query param support (?ch=1..7, ?tab=cinema|lab|db, ?mode=simple|advanced, ?pause=1) */
@@ -2911,11 +3137,21 @@ requestAnimationFrame(cinemaLoop);
   try {
     const [stRes, gsRes] = await Promise.all([fetch("/api/state"), fetch("/api/guided_steps")]);
     const st = await stRes.json();
+    multiUserMode = !!st.multi_user;
     renderState(st);
     guidedSteps = (await gsRes.json()).steps || [];
     if (guidedSteps.length) loadStep(0);
     if (!urlTab && (st.default_tab === "lab" || st.default_tab === "db")) {
       setTab(st.default_tab);
+    }
+    if (multiUserMode) {
+      clearVisibleVaultData();
+      const saved = _readSessionToken();
+      if (saved) {
+        await unlockVaultWithToken(saved);
+      } else {
+        showVaultLogon("");
+      }
     }
   } catch (err) {
     console.error("Failed to fetch initial state:", err);

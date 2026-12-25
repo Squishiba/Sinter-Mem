@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import pathlib
 import stat
 import sys
@@ -669,10 +670,142 @@ def test_model_scoped_memories_endpoints():
     print("[PASS] test_model_scoped_memories_endpoints (model_scope upsert, fingerprint filter, chat isolation, set_model_scope)")
 
 
+def test_multi_user_vault_ui_isolation():
+    import subprocess
+    from universal_attn_memory.vault import MultiUserVaultManager
+
+    with tempfile.TemporaryDirectory() as tmp:
+        vdir = pathlib.Path(tmp) / "vault"
+        vm = MultiUserVaultManager(vdir)
+        _, alice_tok = vm.create_user("alice", display_name="Alice", encrypted=True)
+        _, bob_tok = vm.create_user("bob", display_name="Bob", encrypted=True)
+        vm.shutdown()
+
+        state = ConsoleState(
+            mock=True,
+            vault_dir=vdir,
+            idle_timeout_s=1800.0,
+            default_tab="db",
+            brand_name="Sinter Vault Test",
+        )
+        httpd = build_server("127.0.0.1", 0, state)
+        port = httpd.server_address[1]
+        base = f"http://127.0.0.1:{port}"
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+
+        def _req(method: str, path: str, payload: dict | None = None, token: str | None = None) -> tuple[int, dict]:
+            headers = {}
+            data = None
+            if payload is not None:
+                data = json.dumps(payload).encode("utf-8")
+                headers["Content-Type"] = "application/json"
+            if token:
+                headers["Authorization"] = f"Bearer {token}"
+            req = urllib.request.Request(f"{base}{path}", data=data, headers=headers, method=method)
+            try:
+                with urllib.request.urlopen(req, timeout=10.0) as resp:
+                    raw = resp.read().decode("utf-8")
+                    return resp.status, (json.loads(raw) if raw else {})
+            except urllib.error.HTTPError as exc:
+                raw = exc.read().decode("utf-8")
+                return exc.code, (json.loads(raw) if raw else {})
+
+        try:
+            # 1. HTML hygiene & Win98 Logon Dialog markers
+            code, html = _http_get(f"{base}/")
+            assert code == 200
+            assert "https://" not in html and "http://" not in html
+            for bad_glyph in ("\u23ee", "\u23f8", "\u23ed", "\u274c", "\u2715", "\U0001f9ea", "\u25b8"):
+                assert bad_glyph not in html, f"Disallowed tofu glyph found: {bad_glyph!r}"
+            for needle in ("Sinter Vault Logon", "Unlock Vault", "sinter_vault_token", "sessionStorage", "vaultLockBtn"):
+                assert needle in html, f"Missing multi-user UI marker: {needle!r}"
+            assert "localStorage.setItem(\"sinter_vault_token\"" not in html
+
+            # 2. /api/state exposes multi_user=True with zero leaked user data
+            c_st, st = _req("GET", "/api/state")
+            assert c_st == 200 and st["multi_user"] is True
+            assert st["lessons"] == [] and st["total_lesson_count"] == 0
+
+            # 3. Unauthenticated & invalid-token requests return 401
+            for m, pth, body in (
+                ("GET", "/api/db/lessons", None),
+                ("GET", "/api/db/projects", None),
+                ("GET", "/api/db/events", None),
+                ("POST", "/api/chat", {"message": "hello", "mode": "on"}),
+                ("POST", "/api/db/upsert", {"rule": "nope"}),
+            ):
+                c0, e0 = _req(m, pth, body, token=None)
+                assert c0 == 401 and e0.get("error") == "unauthorized", f"Expected 401 on {m} {pth}, got {c0}"
+                c_bad, e_bad = _req(m, pth, body, token="sinter_alice_invalid")
+                assert c_bad == 401 and e_bad.get("error") == "unauthorized"
+
+            c_ubad, _ = _req("POST", "/api/auth/unlock", {"token": "bad_tok"})
+            assert c_ubad == 401
+
+            # 4. Alice unlocks & writes ALICE_SECRET_777; Bob unlocks & writes BOB_SECRET_888
+            c_ua, ua = _req("POST", "/api/auth/unlock", token=alice_tok)
+            assert c_ua == 200 and ua["ok"] is True and ua["user_id"] == "alice" and ua["encrypted"] is True
+            c_ub, ub = _req("POST", "/api/auth/unlock", {"token": bob_tok})
+            assert c_ub == 200 and ub["ok"] is True and ub["user_id"] == "bob" and ub["encrypted"] is True
+
+            c_aup, _ = _req("POST", "/api/db/upsert", {
+                "lesson_id": "A-1",
+                "rule": "ALICE_SECRET_777 always use metric bolts.",
+            }, token=alice_tok)
+            assert c_aup == 200
+
+            c_bup, _ = _req("POST", "/api/db/upsert", {
+                "lesson_id": "B-1",
+                "rule": "BOB_SECRET_888 always use imperial nuts.",
+            }, token=bob_tok)
+            assert c_bup == 200
+
+            # 5. Strict per-user isolation on /api/db/lessons & /api/chat
+            _, al = _req("GET", "/api/db/lessons", token=alice_tok)
+            assert [x["lesson_id"] for x in al["lessons"]] == ["A-1"]
+            assert "BOB_SECRET_888" not in json.dumps(al)
+
+            _, bl = _req("GET", "/api/db/lessons", token=bob_tok)
+            assert [x["lesson_id"] for x in bl["lessons"]] == ["B-1"]
+            assert "ALICE_SECRET_777" not in json.dumps(bl)
+
+            _, ach = _req("POST", "/api/chat", {"message": "metric bolts and imperial nuts", "mode": "on"}, token=alice_tok)
+            assert "A-1" in ach["active_lesson_ids"] and "B-1" not in ach["active_lesson_ids"]
+
+            _, bch = _req("POST", "/api/chat", {"message": "metric bolts and imperial nuts", "mode": "on"}, token=bob_tok)
+            assert "B-1" in bch["active_lesson_ids"] and "A-1" not in bch["active_lesson_ids"]
+
+            # 6. Lock Alice cleanly & verify re-unlock still reads encrypted persistence
+            c_lk, lk = _req("POST", "/api/auth/lock", {}, token=alice_tok)
+            assert c_lk == 200 and lk["ok"] is True
+            assert "alice" not in state._user_states
+
+            c_re, re_d = _req("POST", "/api/auth/unlock", token=alice_tok)
+            assert c_re == 200 and re_d["user_id"] == "alice"
+            _, al2 = _req("GET", "/api/db/lessons", token=alice_tok)
+            assert [x["lesson_id"] for x in al2["lessons"]] == ["A-1"]
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+            state.close()
+
+        # 7. Verify ui_cli --help lists --vault-dir & --idle-timeout-s
+        proc = subprocess.run(
+            [sys.executable, "-m", "universal_attn_memory.ui_cli", "--help"],
+            capture_output=True, text=True, check=True,
+            env={**os.environ, "PYTHONPATH": str(PKG_ROOT)},
+        )
+        assert "--vault-dir" in proc.stdout and "--idle-timeout-s" in proc.stdout
+
+    print("[PASS] test_multi_user_vault_ui_isolation (401 gates, encrypted unlock/lock, alice/bob isolation, ui_cli --vault-dir)")
+
+
 if __name__ == "__main__":
     test_demo_console_end_to_end()
     test_ball7_ckpt_preload_export()
     test_db_manager_endpoints_file_wal()
     test_skills_and_self_tuning_endpoints()
     test_model_scoped_memories_endpoints()
+    test_multi_user_vault_ui_isolation()
     print("\nALL_DEMO_CONSOLE_CPU_TESTS_PASSED")

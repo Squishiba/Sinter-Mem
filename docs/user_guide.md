@@ -227,6 +227,63 @@ branch_cache = snap_engine.stack_onto_cache(base_cache, active_snaps, model)
 
 ---
 
+## Walkthrough 6: Multi-User Encrypted Vaults (Sharing One Server Safely)
+
+**Scenario:** Two or more people (or you + a teammate/household) share one GPU server running Sinter. Everyone wants their own private memories & skills encrypted at rest, with zero chance of Alice's personal facts leaking into Bob's chats — plus optional shared team rules.
+
+### Step 1 — Install the Optional Encryption Extra
+
+```bash
+pip install -e ".[crypto]"
+```
+
+*(Installs `cryptography` for standard **AES-256-GCM** authenticated encryption paired with Python's built-in `scrypt` key derivation. Single-user mode continues to work with zero extra packages.)*
+
+### Step 2 — Create Encrypted User Vaults (`sinter-vault`)
+
+```bash
+# Create Alice's and Bob's encrypted vaults (each prints a Bearer token ONCE — save it!)
+sinter-vault --vault-dir ./vaults create-user alice --display-name "Alice" --admin
+sinter-vault --vault-dir ./vaults create-user bob   --display-name "Bob"
+
+# Optional: add a non-secret shared team rule everyone receives (read-only for regular users)
+sinter-vault --vault-dir ./vaults add-shared \
+  --id team-lint \
+  --rule "Always format Python files with 4-space indentation and type hints."
+```
+
+Each user gets a physically separate `vaults/users/<user_id>/sinter.db` and encrypted `snapshots/` folder (`0700`/`0600` permissions). Raw Bearer tokens are **never** stored on disk — only salted `scrypt` hashes — and `0` bytes of plaintext memory content appear in `sinter.db` or cached `.pt` snapshots.
+
+### Step 3 — Start the Multi-User Browser Manager & Proxy
+
+```bash
+# Terminal 1: Windows 98 Memory Manager with Logon Dialog
+sinter-ui --vault-dir ./vaults --host 0.0.0.0 --port 8765
+
+# Terminal 2: Multi-user OpenAI Proxy (requires each user's Bearer token)
+sinter-proxy --upstream http://127.0.0.1:8000 --vault-dir ./vaults --host 0.0.0.0 --port 8770 --fallback-prompt-inject
+```
+
+### Step 4 — Connect From Each Person's Computer
+
+* **Browser UI (`http://<server-ip>:8765`):** Shows a classic Windows 98 **Sinter Vault Logon** dialog. Paste your Bearer token (`sinter_alice_...`) to unlock your private vault. Click **`Lock`** (or close the tab) anytime to zeroize your key in RAM and lock the UI.
+* **OpenCode / Open WebUI / Continue / `curl`:** Paste your personal Bearer token directly into the app's **API Key** field and set the Base URL to `http://<server-ip>:8770/v1`.
+  * Missing or invalid tokens get `401 Unauthorized`.
+  * Alice's token routes strictly to Alice's encrypted vault (`X-Sinter-User: alice`); Bob's routes strictly to Bob's (`X-Sinter-User: bob`).
+  * Idle vaults automatically lock and zeroize their keys from RAM (`--idle-timeout-s 1800`).
+
+### Rotating a Compromised Token or Disabling a User
+
+```bash
+# Re-encrypts Alice's DB + snapshots atomically under a brand-new token (old token immediately invalid)
+sinter-vault --vault-dir ./vaults rotate-token alice --old-token sinter_alice_...
+
+# Immediately lock out a user without deleting their vault
+sinter-vault --vault-dir ./vaults disable-user bob
+```
+
+---
+
 ## Quick Cheat Sheet: Which Mode Should I Use?
 
 | Your Setup | Recommended Sinter Path | Setup Effort |

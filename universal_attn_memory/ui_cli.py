@@ -15,6 +15,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         description="Launch the Sinter Frutiger Aero Browser UI (defaulting to the Memory DB tab).",
     )
     p.add_argument("--db", default="sinter.db", help="Path to SQLite sinter.db (default: sinter.db)")
+    p.add_argument("--vault-dir", default="", help="Optional multi-user encrypted vault directory")
+    p.add_argument("--idle-timeout-s", type=float, default=1800.0, help="Idle timeout in seconds for unlocked user vaults")
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=8765)
     p.add_argument("--vllm-url", default=None, help="Optional live OpenAI-compatible vLLM URL (runs offline --mock if omitted)")
@@ -47,6 +49,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         forwarded.extend(["--lessons-jsonl", str(args.lessons_jsonl)])
     if args.ball7_ckpt:
         forwarded.extend(["--ball7-ckpt", str(args.ball7_ckpt)])
+    if args.vault_dir:
+        forwarded.extend(["--vault-dir", str(args.vault_dir), "--idle-timeout-s", str(args.idle_timeout_s)])
     return demo_server.main(forwarded)
 
 

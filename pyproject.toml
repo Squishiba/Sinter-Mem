@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sinter-memory"
-version = "0.2.0"
+version = "0.3.0"
 description = "Zero-dreaming, serving-agnostic tri-mode attention memory & skills for LLMs (PyTorch/HF, vLLM/SGLang, and C99/llama.cpp)."
 readme = "README.md"
 license = { text = "Apache-2.0" }
@@ -31,6 +31,7 @@ Issues = "https://github.com/Squishiba/Sinter-Mem/issues"
 
 [project.optional-dependencies]
 hf = ["transformers>=4.45"]
+crypto = ["cryptography>=41.0"]
 dev = ["pytest>=8.0"]
 
 [project.scripts]
@@ -38,6 +39,7 @@ sinter-mint = "universal_attn_memory.mint_cli:main"
 sinter-ui = "universal_attn_memory.ui_cli:main"
 sinter-proxy = "universal_attn_memory.proxy:main"
 sinter-verify = "universal_attn_memory.verify_cli:main"
+sinter-vault = "universal_attn_memory.vault_cli:main"
 
 [tool.setuptools.packages.find]
 include = ["universal_attn_memory*", "sinter*", "demo*"]

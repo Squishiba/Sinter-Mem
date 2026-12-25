@@ -154,6 +154,13 @@ from .state_snapshot import (
     rotate_half,
     shift_key_forward,
 )
+from .vault import (
+    EncryptedLessonStore,
+    MultiUserVaultManager,
+    UnlockedUserSession,
+    UserVaultRecord,
+    VaultCrypto,
+)
 from .verify_cli import (
     format_verification_table,
     run_model_verification,
@@ -188,6 +195,7 @@ __all__ = [
     "DistillCandidate",
     "DualModeMemoryRouter",
     "DualModeRouteResult",
+    "EncryptedLessonStore",
     "ExactFactEntry",
     "ExactFactStore",
     "FADE_MODES",
@@ -220,6 +228,7 @@ __all__ = [
     "MemoryBallBundle",
     "MemoryLifecycleManager",
     "ModelFingerprint",
+    "MultiUserVaultManager",
     "NemoChonkDSAMemoryAdapter",
     "NullValueSquelchProjector",
     "OverlapHandle",
@@ -251,6 +260,9 @@ __all__ = [
     "UnifiedStateSnapshotEngine",
     "UniversalMemoryBankPool",
     "UniversalMemoryServingRuntime",
+    "UnlockedUserSession",
+    "UserVaultRecord",
+    "VaultCrypto",
     "VLLMSGLangSinterAdapter",
     "VirtualKVTileDescriptor",
     "WarmupStatus",

@@ -169,6 +169,9 @@ class SinterProxyConfig:
     timeout_s: float = 120.0
     api_key: str | None = None
     auto_mint_model: str = ""
+    vault_dir: str = ""
+    require_auth: bool = False
+    idle_timeout_s: float = 1800.0
 
 
 class SinterOpenAIProxy:
@@ -182,9 +185,21 @@ class SinterOpenAIProxy:
     ) -> None:
         self.config = config
         self.upstream_base = config.upstream_url.rstrip("/")
-        self.store = SQLiteLessonStore(config.db_path)
-        self.lifecycle = MemoryLifecycleManager(store=self.store)
-        self.skill_router = SkillRouter(feature_dim=1, sensitivity="balanced")
+        self.multi_user = bool(config.vault_dir)
+        self.vault_manager = None
+        if self.multi_user:
+            from .vault import MultiUserVaultManager
+            self.vault_manager = MultiUserVaultManager(
+                config.vault_dir,
+                idle_timeout_s=config.idle_timeout_s,
+            )
+            self.store = None
+            self.lifecycle = None
+            self.skill_router = None
+        else:
+            self.store = SQLiteLessonStore(config.db_path)
+            self.lifecycle = MemoryLifecycleManager(store=self.store)
+            self.skill_router = SkillRouter(feature_dim=1, sensitivity="balanced")
         self.router_fn = router_fn if router_fn is not None else default_keyword_router
         self.current_model_id: str = str(config.model_id or "")
         self.current_model_fingerprint: str = (
@@ -197,7 +212,10 @@ class SinterOpenAIProxy:
         for th in list(self._auto_mint_threads):
             if th.is_alive():
                 th.join(timeout=1.0)
-        self.store.close()
+        if self.vault_manager is not None:
+            self.vault_manager.shutdown()
+        elif self.store is not None:
+            self.store.close()
 
     def _resolve_project_id(self, headers: Any, payload: dict[str, Any]) -> str:
         hdr = headers.get("X-Sinter-Project") if headers is not None else None
@@ -210,8 +228,20 @@ class SinterOpenAIProxy:
             return str(payload["sinter_project"]).strip()
         return self.config.default_project
 
-    def _lookup_artifact_ref(self, lesson_id: str, model_id: str):
-        refs = self.store.get_artifact_refs(
+    def _extract_bearer_token(self, headers: Any) -> str:
+        if headers is None:
+            return ""
+        auth = headers.get("Authorization")
+        if auth and str(auth).lower().startswith("bearer "):
+            return str(auth)[7:].strip()
+        x_tok = headers.get("X-Sinter-Token")
+        return str(x_tok).strip() if x_tok else ""
+
+    def _lookup_artifact_ref(self, lesson_id: str, model_id: str, *, store: Any = None):
+        target_store = store if store is not None else self.store
+        if target_store is None:
+            return None
+        refs = target_store.get_artifact_refs(
             lesson_id=lesson_id,
             model_id=(model_id or None),
             layer_id=self.config.layer_id,
@@ -219,7 +249,7 @@ class SinterOpenAIProxy:
         if refs:
             return refs[0]
         if model_id:
-            refs_any = self.store.get_artifact_refs(lesson_id=lesson_id, layer_id=self.config.layer_id)
+            refs_any = target_store.get_artifact_refs(lesson_id=lesson_id, layer_id=self.config.layer_id)
             if refs_any:
                 return refs_any[0]
         return None
@@ -271,6 +301,8 @@ class SinterOpenAIProxy:
         self,
         payload: dict[str, Any],
         headers: Any,
+        *,
+        user_session: Any = None,
     ) -> tuple[dict[str, Any], dict[str, str]]:
         """Augment an OpenAI request payload in-place copy & return diagnostic headers."""
         out_payload = dict(payload)
@@ -284,6 +316,11 @@ class SinterOpenAIProxy:
                 out_payload["extra_body"] = eb
             else:
                 out_payload.pop("extra_body", None)
+
+        eff_store = user_session.store if user_session is not None else self.store
+        eff_lifecycle = user_session.lifecycle if user_session is not None else self.lifecycle
+        eff_sr = user_session.skill_router if user_session is not None else self.skill_router
+        eff_lock = user_session.lock if user_session is not None else self._lock
 
         user_text = _extract_latest_user_text(out_payload)
         hdr_model = headers.get("X-Sinter-Model") if headers is not None else None
@@ -302,29 +339,38 @@ class SinterOpenAIProxy:
             else None
         )
 
-        with self._lock:
-            self.lifecycle.record_turn(project_id)
-            raw_scoped = self.store.list_lessons(
-                status="active",
-                project_id=project_id,
-                include_global=True,
-            )
-            if req_model:
-                scoped_lessons = [
-                    ls for ls in raw_scoped
-                    if ls.model_scope in ("all", req_model, cur_model_fp)
-                ]
+        with eff_lock:
+            eff_lifecycle.record_turn(project_id)
+            if user_session is not None and self.vault_manager is not None:
+                scoped_lessons = self.vault_manager.merged_active_lessons(
+                    user_session,
+                    project_id=project_id,
+                    include_global=True,
+                    model_id=req_model,
+                    model_fingerprint=cur_model_fp,
+                )
             else:
-                scoped_lessons = raw_scoped
+                raw_scoped = eff_store.list_lessons(
+                    status="active",
+                    project_id=project_id,
+                    include_global=True,
+                )
+                if req_model:
+                    scoped_lessons = [
+                        ls for ls in raw_scoped
+                        if ls.model_scope in ("all", req_model, cur_model_fp)
+                    ]
+                else:
+                    scoped_lessons = raw_scoped
             skill_lessons = [ls for ls in scoped_lessons if ls.memory_type == "skill"]
             non_skill_lessons = [ls for ls in scoped_lessons if ls.memory_type != "skill"]
             matched = self.router_fn(user_text, non_skill_lessons) if user_text else []
 
             # Hydrate active skill entries into SkillRouter (preserving hysteresis latches).
             live_skill_ids = {ls.lesson_id for ls in skill_lessons}
-            for stale_sid in list(self.skill_router.skills.keys()):
+            for stale_sid in list(eff_sr.skills.keys()):
                 if stale_sid not in live_skill_ids:
-                    self.skill_router.skills.pop(stale_sid, None)
+                    eff_sr.skills.pop(stale_sid, None)
             for ls in skill_lessons:
                 meta = ls.metadata or {}
                 entry = SkillEntry(
@@ -340,9 +386,9 @@ class SinterOpenAIProxy:
                     tau_maybe=(None if meta.get("tau_maybe") is None else float(meta["tau_maybe"])),
                     pinned=ls.pinned,
                 )
-                self.skill_router.skills[entry.skill_id] = entry
+                eff_sr.skills[entry.skill_id] = entry
             skill_res = (
-                self.skill_router.route_text(
+                eff_sr.route_text(
                     user_text,
                     project_id=project_id,
                     session_id=session_id,
@@ -382,7 +428,7 @@ class SinterOpenAIProxy:
             fallback_rules: list[StoredLesson] = []
             for ls in active_behaviors:
                 ref = (
-                    self._lookup_artifact_ref(ls.lesson_id, req_model or self.config.model_id)
+                    self._lookup_artifact_ref(ls.lesson_id, req_model or self.config.model_id, store=eff_store)
                     if self.config.enable_vllm_attn_memory
                     else None
                 )
@@ -419,10 +465,10 @@ class SinterOpenAIProxy:
             _inject_context_block(out_payload, "\n\n".join(blocks))
 
         if fired_ids:
-            with self._lock:
-                self.lifecycle.record_fire(fired_ids, project_id=project_id)
+            with eff_lock:
+                eff_lifecycle.record_fire(fired_ids, project_id=project_id)
 
-        if self.config.enable_auto_mint:
+        if self.config.enable_auto_mint and user_session is None:
             self._schedule_auto_mint(user_text, project_id, req_model)
 
         diag_headers = {
@@ -433,13 +479,27 @@ class SinterOpenAIProxy:
             "X-Sinter-Active-Skills": ("" if skill_res is None else ",".join(skill_res.full_skill_ids)),
             "X-Sinter-Maybe-Skills": ("" if skill_res is None else ",".join(skill_res.maybe_skill_ids)),
         }
+        if user_session is not None:
+            diag_headers["X-Sinter-User"] = user_session.user_id
         return out_payload, diag_headers
 
     def health_dict(self) -> dict[str, Any]:
+        if self.multi_user and self.vault_manager is not None:
+            return {
+                "ok": True,
+                "status": "ok",
+                "multi_user": True,
+                "upstream": self.upstream_base,
+                "vault_dir": str(self.vault_manager.vault_dir),
+                "default_project": self.config.default_project,
+                "users": len(self.vault_manager.list_users()),
+            }
         with self._lock:
-            active_n = len(self.store.list_lessons(status="active"))
+            active_n = len(self.store.list_lessons(status="active")) if self.store is not None else 0
         return {
             "ok": True,
+            "status": "ok",
+            "multi_user": False,
             "upstream": self.upstream_base,
             "db": self.config.db_path,
             "default_project": self.config.default_project,
@@ -527,7 +587,16 @@ def _make_handler(proxy: SinterOpenAIProxy) -> type[BaseHTTPRequestHandler]:
                 self._send_json(400, {"error": f"invalid_json: {exc}"})
                 return
 
-            out_payload, diag_headers = proxy.prepare_request(payload, self.headers)
+            user_session = None
+            if proxy.multi_user and proxy.vault_manager is not None:
+                tok = proxy._extract_bearer_token(self.headers)
+                try:
+                    user_session = proxy.vault_manager.authenticate_and_unlock(tok)
+                except PermissionError:
+                    self._send_json(401, {"error": "unauthorized"})
+                    return
+
+            out_payload, diag_headers = proxy.prepare_request(payload, self.headers, user_session=user_session)
             is_stream = bool(out_payload.get("stream", False))
             url = proxy.upstream_base + self.path
             req = urllib.request.Request(
@@ -615,6 +684,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--auto-mint-model", default="", help="Model name for Stage-2 auto-mint calls")
     p.add_argument("--default-behavior-gain", type=float, default=0.0, help="Default log-gain for vllm_xargs.attn_memory")
     p.add_argument("--timeout-s", type=float, default=120.0, help="Upstream HTTP timeout in seconds")
+    p.add_argument("--vault-dir", default="", help="Enable multi-user encrypted vaults rooted at this directory")
+    p.add_argument("--require-auth", action="store_true", help="Require Bearer token auth (automatic when --vault-dir is set)")
+    p.add_argument("--idle-timeout-s", type=float, default=1800.0, help="Idle session zeroize timeout in seconds")
     return p
 
 
@@ -632,6 +704,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         default_behavior_gain=float(args.default_behavior_gain),
         timeout_s=float(args.timeout_s),
         auto_mint_model=args.auto_mint_model,
+        vault_dir=args.vault_dir,
+        require_auth=bool(args.require_auth),
+        idle_timeout_s=float(args.idle_timeout_s),
     )
     server, proxy = create_proxy_server(cfg, host=args.host, port=args.port)
     print(

@@ -62,15 +62,21 @@ sinter-verify --model <hf_model_id_or_path> --quick
 sinter-verify --model <hf_model_id_or_path> --out report.json
 ```
 
-### 4. Drop-In OpenAI Proxy (Works with vLLM, Ollama, SGLang, `llama-server`)
+### 4. Drop-In OpenAI Proxy (Single-User or Multi-User Encrypted Vaults)
 
-Point any existing chat UI or agent at Sinter's built-in proxy so it automatically routes memories from the same `sinter.db` file:
+Point any existing chat UI or agent at Sinter's built-in proxy so it automatically routes memories from the same `sinter.db` file (or per-user encrypted vaults):
 
 ```bash
-sinter-proxy --upstream http://127.0.0.1:8000 --db sinter.db --port 8090
+# Single-user mode:
+sinter-proxy --upstream http://127.0.0.1:8000 --db sinter.db --port 8770 --fallback-prompt-inject
+
+# Multi-user encrypted mode (each user authenticates with their Bearer API key):
+sinter-vault --vault-dir ./vaults create-user alice
+sinter-proxy --upstream http://127.0.0.1:8000 --vault-dir ./vaults --port 8770 --fallback-prompt-inject
+sinter-ui --vault-dir ./vaults --port 8765
 ```
 
-Send requests to `http://127.0.0.1:8090/v1/chat/completions` (streaming supported). Pass optional `X-Sinter-Project: my-repo`, `X-Sinter-Model: <model-id>`, or `X-Sinter-Skill-Sensitivity: strict|balanced|lenient` headers to isolate memories by project or model.
+Send requests to `http://127.0.0.1:8770/v1/chat/completions` (streaming supported). Pass optional `X-Sinter-Project: my-repo`, `X-Sinter-Model: <model-id>`, or `X-Sinter-Skill-Sensitivity: strict|balanced|lenient` headers to isolate memories by project or model. In multi-user mode, pass each user's token in `Authorization: Bearer <token>` (the standard API key field in OpenCode, Open WebUI, and Continue).
 
 ### 5. Attach Directly to PyTorch / HuggingFace
 
@@ -139,6 +145,7 @@ Export any memory bundle with `engine.export_sinter_bin("model.sinter.bin")` and
    * **Invisible load-time warmup (`InvisibleWarmupManager`):** Plain text in `sinter.db` / `SKILL.md` is always the universal source of truth. When you load a new model (including quantized models or Mamba-2 hybrids), Sinter fingerprints it and captures native Attention `KV` + Mamba-2 `SSM` state snapshots in a single background forward pass (~30–400 ms per memory, `0` gradients) — caching them by `(model_fingerprint, content_hash)` so subsequent loads are instant.
    * **Clean-branch turn-boundary injection:** Active snapshots are stacked into a single continuous system block on an ephemeral branch at the current turn boundary, preserving frozen long-context prefix caches (even past `SWA=512` sliding windows!) with **`0` multi-turn bleed**.
    * **Model-scoped memories:** Mark any memory as **All Models** (default) or **This Model Only** (for model-specific quirks) — Sinter automatically isolates model-specific rules whenever you swap models.
+   * **Multi-user encrypted vaults (optional):** Sharing one GPU server? Flip on `--vault-dir ./vaults` to give each person their own physically isolated `AES-256-GCM` + `scrypt` encrypted SQLite vault and encrypted snapshot cache unlocked via their personal Bearer API key (`0` plaintext bytes on disk, automatic idle key zeroization, plus optional read-only shared team rules).
 
 ---
 
@@ -162,7 +169,7 @@ Tested on live hardware across both **Zero-Gradient Unified State-Snapshot** (`0
 ## Running Tests & Examples
 
 ```bash
-# Run all 16 CPU + C99 test suites (no GPU required)
+# Run all 17 CPU + C99 test suites (no GPU required)
 for t in tests/test_*.py; do
   CUDA_VISIBLE_DEVICES="" HIP_VISIBLE_DEVICES="" ROCR_VISIBLE_DEVICES="" OMP_NUM_THREADS=1 python3 "$t" || exit 1
 done

@@ -397,11 +397,14 @@ class ConsoleState:
         lessons_jsonl_path: str | pathlib.Path | None = None,
         ball7_ckpt: str | pathlib.Path | None = None,
         db_path: str | pathlib.Path | None = None,
+        vault_dir: str | pathlib.Path | None = None,
+        idle_timeout_s: float = 1800.0,
         default_tab: str = "cinema",
         brand_name: str = BRAND_NAME,
         admission_threshold: float = 0.65,
         agc_knee: float = 1.0,
         preload_mock_defaults: bool = True,
+        _injected_session: Any | None = None,
     ) -> None:
         if default_tab not in ("cinema", "lab", "db"):
             raise ValueError(f"Unsupported default_tab={default_tab!r}; expected cinema|lab|db")
@@ -418,18 +421,13 @@ class ConsoleState:
         self.admission_threshold = float(admission_threshold)
         self.agc_knee = float(agc_knee)
         self._lock = threading.RLock()
+        self._user_states: dict[str, tuple[int, ConsoleState]] = {}
 
-        if db_path is not None and str(db_path).strip():
-            resolved_db = str(db_path).strip()
-        elif self.artifact_dir is not None:
-            self.artifact_dir.mkdir(parents=True, exist_ok=True)
-            resolved_db = str(self.artifact_dir / "sinter.db")
-        else:
-            resolved_db = ":memory:"
-        self.db_path = resolved_db
-        self.store = SQLiteLessonStore(resolved_db)
-        self.lifecycle = MemoryLifecycleManager(store=self.store, load_from_store=True)
-        self.skill_router = SkillRouter(feature_dim=self.hidden_dim, sensitivity="balanced")
+        vault_str = str(vault_dir).strip() if vault_dir is not None else ""
+        self.vault_dir = vault_str or None
+        self.idle_timeout_s = float(idle_timeout_s)
+        self.multi_user = bool(vault_str) and _injected_session is None
+        self.vault_manager: Any | None = None
 
         self.lessons: dict[str, ConsoleLesson] = {}
         self._precompiled_banks: dict[str, tuple[str, str, int]] = {}
@@ -448,6 +446,35 @@ class ConsoleState:
             "distill_calls": 0,
         }
 
+        if self.multi_user:
+            from universal_attn_memory.vault import MultiUserVaultManager
+            self.vault_manager = MultiUserVaultManager(vault_str, idle_timeout_s=self.idle_timeout_s)
+            self.db_path = f"vault:{vault_str}"
+            self.store = None  # type: ignore[assignment]
+            self.lifecycle = None  # type: ignore[assignment]
+            self.skill_router = SkillRouter(feature_dim=self.hidden_dim, sensitivity="balanced")
+            return
+
+        if _injected_session is not None:
+            self.store = _injected_session.store
+            self.lifecycle = _injected_session.lifecycle
+            self.skill_router = _injected_session.skill_router
+            self.db_path = f"vault-user:{_injected_session.user_id}"
+            self._hydrate_active_from_store()
+            return
+
+        if db_path is not None and str(db_path).strip():
+            resolved_db = str(db_path).strip()
+        elif self.artifact_dir is not None:
+            self.artifact_dir.mkdir(parents=True, exist_ok=True)
+            resolved_db = str(self.artifact_dir / "sinter.db")
+        else:
+            resolved_db = ":memory:"
+        self.db_path = resolved_db
+        self.store = SQLiteLessonStore(resolved_db)
+        self.lifecycle = MemoryLifecycleManager(store=self.store, load_from_store=True)
+        self.skill_router = SkillRouter(feature_dim=self.hidden_dim, sensitivity="balanced")
+
         if self.artifact_dir is not None:
             self.artifact_dir.mkdir(parents=True, exist_ok=True)
 
@@ -465,6 +492,45 @@ class ConsoleState:
 
         # Hydrate any pre-existing active DB records into the live rack
         self._hydrate_active_from_store()
+
+    def get_user_state(self, session: Any) -> "ConsoleState":
+        """Return an isolated per-user ConsoleState bound to an unlocked vault session."""
+        with self._lock:
+            uid = str(session.user_id)
+            store_id = id(session.store)
+            cached = self._user_states.get(uid)
+            if cached is not None and cached[0] == store_id:
+                return cached[1]
+            sub = ConsoleState(
+                mock=self.mock,
+                vllm_url=self.vllm_url,
+                model=self.model,
+                layer_id=self.layer_id,
+                hidden_dim=self.hidden_dim,
+                default_tab=self.default_tab,
+                brand_name=self.brand_name,
+                admission_threshold=self.admission_threshold,
+                agc_knee=self.agc_knee,
+                preload_mock_defaults=False,
+                _injected_session=session,
+            )
+            self._user_states[uid] = (store_id, sub)
+            return sub
+
+    def lock_user_session(self, user_id: str) -> bool:
+        with self._lock:
+            self._user_states.pop(user_id, None)
+            if self.vault_manager is None:
+                return False
+            return bool(self.vault_manager.lock_user(user_id))
+
+    def close(self) -> None:
+        with self._lock:
+            self._user_states.clear()
+            if self.vault_manager is not None:
+                self.vault_manager.shutdown()
+            elif self.store is not None:
+                self.store.close()
 
     @staticmethod
     def _split_csv_text(text: str) -> list[str]:
@@ -1552,7 +1618,7 @@ class ConsoleState:
                 "projects": self.db_list_projects()["projects"],
                 "active_model_id": self.active_model_id,
                 "db_path": self.db_path,
-                "fts5": self.store.has_fts5,
+                "fts5": bool(getattr(self.store, "has_fts5", False)),
             }
 
     def db_list_events(self, *, lesson_id: str | None = None, limit: int = 60) -> dict[str, Any]:
@@ -1879,10 +1945,43 @@ class ConsoleState:
 
     def get_state(self) -> dict[str, Any]:
         with self._lock:
+            if self.multi_user:
+                return {
+                    "brand_name": self.brand_name,
+                    "default_tab": self.default_tab,
+                    "multi_user": True,
+                    "db_path": "vault",
+                    "skill_sensitivity": self.skill_router.sensitivity,
+                    "skill_sensitivity_presets": {k: dict(v) for k, v in SKILL_SENSITIVITY_PRESETS.items()},
+                    "backend_mode": "mock" if self.mock else "live",
+                    "vllm_url": self.vllm_url,
+                    "model": self.model,
+                    "active_model_id": self.active_model_id,
+                    "layer_id": self.layer_id,
+                    "artifact_dir": None,
+                    "active_lesson_count": 0,
+                    "total_lesson_count": 0,
+                    "lessons": [],
+                    "latest_admission": None,
+                    "latest_automint": None,
+                    "stats": {
+                        "extra_prompt_tokens": 0,
+                        "decode_tps_off": 70.4 if self.mock else None,
+                        "decode_tps_on": 69.8 if self.mock else None,
+                        "total_turns": 0,
+                        "interrupts_fired": 0,
+                        "lessons_minted": 0,
+                        "lessons_merged": 0,
+                        "lessons_vetoed": 0,
+                        "distill_calls": 0,
+                    },
+                    "history": [],
+                }
             lessons_list = [l.to_dict() for l in self.lessons.values()]
             return {
                 "brand_name": self.brand_name,
                 "default_tab": self.default_tab,
+                "multi_user": False,
                 "db_path": self.db_path,
                 "skill_sensitivity": self.skill_router.sensitivity,
                 "skill_sensitivity_presets": {k: dict(v) for k, v in SKILL_SENSITIVITY_PRESETS.items()},
@@ -1916,8 +2015,35 @@ def _make_handler(state: ConsoleState) -> type[BaseHTTPRequestHandler]:
             self.end_headers()
             self.wfile.write(raw)
 
-        def _read_json(self) -> dict[str, Any]:
+        def _extract_token(self, req: dict[str, Any] | None = None) -> str:
+            auth = self.headers.get("Authorization")
+            if auth and str(auth).lower().startswith("bearer "):
+                return str(auth)[7:].strip()
+            x_tok = self.headers.get("X-Sinter-Token")
+            if x_tok and str(x_tok).strip():
+                return str(x_tok).strip()
+            if isinstance(req, dict) and req.get("token"):
+                return str(req["token"]).strip()
+            return ""
+
+        def _require_target(self, req: dict[str, Any] | None = None) -> ConsoleState | None:
+            if not state.multi_user:
+                return state
+            tok = self._extract_token(req)
+            if not tok or state.vault_manager is None:
+                self._send_json(401, {"error": "unauthorized"})
+                return None
+            try:
+                sess = state.vault_manager.authenticate_and_unlock(tok)
+            except PermissionError:
+                self._send_json(401, {"error": "unauthorized"})
+                return None
+            return state.get_user_state(sess)
+
+        def _read_json(self, *, allow_empty: bool = False) -> dict[str, Any]:
             length = int(self.headers.get("Content-Length", "0"))
+            if length == 0 and allow_empty:
+                return {}
             if length <= 0 or length > MAX_REQUEST_BYTES:
                 raise ValueError(f"Invalid Content-Length: {length}")
             body = self.rfile.read(length)
@@ -1958,9 +2084,15 @@ def _make_handler(state: ConsoleState) -> type[BaseHTTPRequestHandler]:
                 self._send_json(200, {"steps": GUIDED_STEPS})
                 return
             if path == "/api/db/projects":
-                self._send_json(200, state.db_list_projects())
+                target = self._require_target()
+                if target is None:
+                    return
+                self._send_json(200, target.db_list_projects())
                 return
             if path == "/api/db/lessons":
+                target = self._require_target()
+                if target is None:
+                    return
                 try:
                     q = (qs.get("q") or [""])[0]
                     st = (qs.get("status") or [""])[0] or None
@@ -1977,7 +2109,7 @@ def _make_handler(state: ConsoleState) -> type[BaseHTTPRequestHandler]:
                         pin_val = False
                     self._send_json(
                         200,
-                        state.db_list_lessons(
+                        target.db_list_lessons(
                             q=q,
                             status=st,
                             memory_type=mt,
@@ -1991,18 +2123,24 @@ def _make_handler(state: ConsoleState) -> type[BaseHTTPRequestHandler]:
                     self._send_json(400, {"error": str(exc)})
                 return
             if path == "/api/db/events":
+                target = self._require_target()
+                if target is None:
+                    return
                 try:
                     lid = (qs.get("lesson_id") or [""])[0] or None
                     lim_raw = (qs.get("limit") or ["60"])[0]
                     lim = int(lim_raw) if lim_raw.strip() else 60
-                    self._send_json(200, state.db_list_events(lesson_id=lid, limit=lim))
+                    self._send_json(200, target.db_list_events(lesson_id=lid, limit=lim))
                 except ValueError as exc:
                     self._send_json(400, {"error": str(exc)})
                 return
             if path == "/api/db/export_skill_md":
+                target = self._require_target()
+                if target is None:
+                    return
                 sid = (qs.get("id") or [""])[0]
                 try:
-                    md = state.db_export_skill_md(sid).encode("utf-8")
+                    md = target.db_export_skill_md(sid).encode("utf-8")
                     self.send_response(200)
                     self.send_header("Content-Type", "text/markdown; charset=utf-8")
                     self.send_header("Content-Disposition", f'attachment; filename="{sid}.SKILL.md"')
@@ -2016,7 +2154,10 @@ def _make_handler(state: ConsoleState) -> type[BaseHTTPRequestHandler]:
                     self._send_json(400, {"error": str(exc)})
                 return
             if path == "/api/db/export_jsonl":
-                raw = state.db_export_jsonl().encode("utf-8")
+                target = self._require_target()
+                if target is None:
+                    return
+                raw = target.db_export_jsonl().encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "application/x-ndjson; charset=utf-8")
                 self.send_header("Content-Disposition", 'attachment; filename="lessons.jsonl"')
@@ -2030,27 +2171,68 @@ def _make_handler(state: ConsoleState) -> type[BaseHTTPRequestHandler]:
         def do_POST(self) -> None:
             path = urlparse(self.path).path
             try:
+                if path == "/api/auth/unlock":
+                    req = self._read_json(allow_empty=True)
+                    if not state.multi_user or state.vault_manager is None:
+                        self._send_json(200, {"ok": True, "user_id": "local", "role": "admin", "encrypted": False})
+                        return
+                    tok = self._extract_token(req)
+                    if not tok:
+                        self._send_json(401, {"error": "unauthorized"})
+                        return
+                    try:
+                        sess = state.vault_manager.authenticate_and_unlock(tok)
+                    except PermissionError:
+                        self._send_json(401, {"error": "unauthorized"})
+                        return
+                    state.get_user_state(sess)
+                    self._send_json(
+                        200,
+                        {
+                            "ok": True,
+                            "user_id": sess.user_id,
+                            "role": sess.role,
+                            "encrypted": sess.crypto is not None,
+                        },
+                    )
+                    return
+                if path == "/api/auth/lock":
+                    req = self._read_json(allow_empty=True)
+                    if state.multi_user and state.vault_manager is not None:
+                        tok = self._extract_token(req)
+                        if tok:
+                            try:
+                                sess = state.vault_manager.authenticate_and_unlock(tok)
+                                state.lock_user_session(sess.user_id)
+                            except PermissionError:
+                                pass
+                    self._send_json(200, {"ok": True})
+                    return
+
                 req = self._read_json()
+                target = self._require_target()
+                if target is None:
+                    return
                 if path == "/api/chat":
-                    self._send_json(200, state.handle_chat(req))
+                    self._send_json(200, target.handle_chat(req))
                 elif path == "/api/toggle_lesson":
-                    self._send_json(200, state.toggle_lesson(req))
+                    self._send_json(200, target.toggle_lesson(req))
                 elif path == "/api/mint_manual":
-                    self._send_json(200, state.mint_manual(req))
+                    self._send_json(200, target.mint_manual(req))
                 elif path == "/api/db/projects":
-                    self._send_json(200, state.db_upsert_project(req))
+                    self._send_json(200, target.db_upsert_project(req))
                 elif path == "/api/db/skill_sensitivity":
-                    self._send_json(200, state.db_set_skill_sensitivity(req))
+                    self._send_json(200, target.db_set_skill_sensitivity(req))
                 elif path == "/api/db/import_skill_md":
-                    self._send_json(200, state.db_import_skill_md(req))
+                    self._send_json(200, target.db_import_skill_md(req))
                 elif path == "/api/db/upsert":
-                    self._send_json(200, state.db_upsert(req))
+                    self._send_json(200, target.db_upsert(req))
                 elif path == "/api/db/action":
-                    self._send_json(200, state.db_action(req))
+                    self._send_json(200, target.db_action(req))
                 elif path == "/api/db/prune":
-                    self._send_json(200, state.db_prune(req))
+                    self._send_json(200, target.db_prune(req))
                 elif path == "/api/db/import_jsonl":
-                    self._send_json(200, state.db_import_jsonl(req))
+                    self._send_json(200, target.db_import_jsonl(req))
                 else:
                     self._send_json(404, {"error": f"Not found: {path}"})
             except KeyError as exc:
@@ -2079,6 +2261,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--lessons-jsonl", default=None)
     p.add_argument("--ball7-ckpt", default=None)
     p.add_argument("--db", default=None, help="Path to SQLite sinter.db (default: <artifact-dir>/sinter.db or :memory:)")
+    p.add_argument("--vault-dir", default="", help="Optional multi-user encrypted vault directory")
+    p.add_argument("--idle-timeout-s", type=float, default=1800.0, help="Idle timeout in seconds for unlocked user vaults")
     p.add_argument("--default-tab", choices=("cinema", "lab", "db"), default="cinema", help="Initial tab on page load")
     p.add_argument("--brand-name", default=BRAND_NAME)
     args = p.parse_args(argv)
@@ -2092,19 +2276,22 @@ def main(argv: list[str] | None = None) -> int:
         lessons_jsonl_path=args.lessons_jsonl,
         ball7_ckpt=args.ball7_ckpt,
         db_path=args.db,
+        vault_dir=args.vault_dir,
+        idle_timeout_s=args.idle_timeout_s,
         default_tab=args.default_tab,
         brand_name=args.brand_name,
     )
     httpd = build_server(args.host, args.port, state)
     mode_tag = "MOCK" if args.mock else f"LIVE ({args.vllm_url})"
-    print(f"[{state.brand_name}] {mode_tag} listening on http://{args.host}:{args.port} (lessons={len(state.lessons)}, db={state.db_path}, tab={state.default_tab})", flush=True)
+    vault_tag = f"vault={state.vault_dir}" if state.multi_user else f"db={state.db_path}"
+    print(f"[{state.brand_name}] {mode_tag} listening on http://{args.host}:{args.port} (lessons={len(state.lessons)}, {vault_tag}, tab={state.default_tab})", flush=True)
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
         httpd.server_close()
-        state.store.close()
+        state.close()
     return 0
 
 

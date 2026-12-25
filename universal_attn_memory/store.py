@@ -329,9 +329,10 @@ _ALLOWED_LIFECYCLE_FIELDS: frozenset[str] = frozenset({
 class SQLiteLessonStore:
     """Zero-dependency WAL-mode SQLite ``LessonStore`` with FTS5 (and LIKE fallback)."""
 
-    def __init__(self, path: str | pathlib.Path = ":memory:") -> None:
+    def __init__(self, path: str | pathlib.Path = ":memory:", *, enable_fts: bool = True) -> None:
         self.path = str(path)
         self._is_memory = self.path == ":memory:"
+        self._enable_fts = bool(enable_fts)
         if not self._is_memory:
             pathlib.Path(self.path).parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
@@ -441,30 +442,33 @@ class SQLiteLessonStore:
                 """,
                 (time.time(),),
             )
-            try:
-                self._conn.execute(
-                    """
-                    CREATE VIRTUAL TABLE IF NOT EXISTS lessons_fts USING fts5(
-                        lesson_id UNINDEXED,
-                        rule,
-                        applicable_text,
-                        near_miss_text
-                    );
-                    """
-                )
-                self._has_fts5 = True
-                # Backfill any pre-existing legacy rows missing from lessons_fts.
-                missing_fts = self._conn.execute(
-                    """
-                    SELECT l.* FROM lessons l
-                    WHERE NOT EXISTS (
-                        SELECT 1 FROM lessons_fts f WHERE f.lesson_id = l.lesson_id
+            if self._enable_fts:
+                try:
+                    self._conn.execute(
+                        """
+                        CREATE VIRTUAL TABLE IF NOT EXISTS lessons_fts USING fts5(
+                            lesson_id UNINDEXED,
+                            rule,
+                            applicable_text,
+                            near_miss_text
+                        );
+                        """
                     )
-                    """
-                ).fetchall()
-                for row in missing_fts:
-                    self._upsert_fts(self._row_to_lesson(row))
-            except sqlite3.OperationalError:
+                    self._has_fts5 = True
+                    # Backfill any pre-existing legacy rows missing from lessons_fts.
+                    missing_fts = self._conn.execute(
+                        """
+                        SELECT l.* FROM lessons l
+                        WHERE NOT EXISTS (
+                            SELECT 1 FROM lessons_fts f WHERE f.lesson_id = l.lesson_id
+                        )
+                        """
+                    ).fetchall()
+                    for row in missing_fts:
+                        self._upsert_fts(self._row_to_lesson(row))
+                except sqlite3.OperationalError:
+                    self._has_fts5 = False
+            else:
                 self._has_fts5 = False
             self._conn.commit()
 

@@ -2,6 +2,19 @@
 
 All notable changes to **Sinter (`sinter-memory`)** are documented in this file.
 
+## v0.3.0 — Multi-User Per-User Encrypted Vaults
+
+### Encrypted Per-User Vaults & Isolation (`universal_attn_memory/vault.py`, `vault_cli.py`)
+- Added **`VaultCrypto`**: industry-standard `AES-256-GCM` (`cryptography.hazmat.primitives.ciphers.aead.AESGCM`, optional extra `sinter-memory[crypto]`) with per-vault salted `hashlib.scrypt` key derivation, fresh 96-bit nonces, per-field AAD binding, and `zeroize()` key wiping on lock.
+- Added **`EncryptedLessonStore`**: wraps `SQLiteLessonStore(..., enable_fts=False)` so **0 plaintext bytes** of memory rules, triggers, origins, or `SKILL.md` bodies ever touch disk or SQLite FTS shadow tables; transparently decrypts on read/search and supports atomic `reencrypt_in_place`.
+- Added **`MultiUserVaultManager`** & **`sinter-vault` CLI**: physically isolated per-user `vaults/users/<user_id>/sinter.db` + encrypted `snapshots/` (`0700`/`0600`), `scrypt`-hashed token registry (`users.json`, raw tokens never persisted), `create-user`, `list-users`, `disable-user`/`enable-user`, atomic `rotate-token` re-encryption, optional read-only `shared` team vault, and automatic idle session eviction + key zeroization.
+- Added optional `crypto` encryption support to `UnifiedStateSnapshot.save`/`load` and `InvisibleWarmupManager`.
+
+### Multi-User Proxy & Windows 98 Logon UI (`proxy.py`, `ui_cli.py`, `demo/`)
+- Added `--vault-dir`, `--require-auth`, and `--idle-timeout-s` to `sinter-proxy` (standard `Authorization: Bearer <token>` routing, `401` on missing/invalid/disabled tokens, `X-Sinter-User` header, zero cross-user leakage; single-user mode 100% unchanged).
+- Added `--vault-dir` and classic **Windows 98 Vault Logon** dialog + `Lock` button (`sessionStorage`-only token handling) to `sinter-ui` / `demo/` (hidden automatically in single-user mode).
+- Added plain-English **Walkthrough 6** in `docs/user_guide.md` and `tests/test_vault.py` (17/17 test suites).
+
 ## v0.2.0 — Unified State-Snapshot, Tri-Mode Skills, Self-Tuning & Windows 98 Classic UI
 
 ### Zero-Gradient Unified State-Snapshot & Invisible Load-Time Auto-Warmup (`state_snapshot.py`, `verify_cli.py`)

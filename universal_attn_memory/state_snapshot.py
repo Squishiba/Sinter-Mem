@@ -20,6 +20,7 @@ from __future__ import annotations
 import copy
 from dataclasses import dataclass, field
 import hashlib
+import io
 import json
 import os
 import pathlib
@@ -482,7 +483,7 @@ class UnifiedStateSnapshot:
             raise KeyError(f"SSM layer {layer_idx} missing recurrent_state or (u_r, vh_r)")
         return s.to(dtype=dtype) if dtype is not None else s
 
-    def save(self, path: str | pathlib.Path) -> pathlib.Path:
+    def save(self, path: str | pathlib.Path, *, crypto: Any = None, aad: bytes = b"") -> pathlib.Path:
         """Atomically save snapshot using pure tensors/primitives (``weights_only=True`` safe)."""
         p = pathlib.Path(path)
         p.parent.mkdir(parents=True, exist_ok=True)
@@ -502,14 +503,25 @@ class UnifiedStateSnapshot:
             "compressed_rank": self.compressed_rank,
         }
         tmp = p.with_suffix(p.suffix + f".tmp.{os.getpid()}.{threading.get_ident()}")
-        torch.save(raw, str(tmp))
+        if crypto is not None:
+            buf = io.BytesIO()
+            torch.save(raw, buf)
+            enc = crypto.encrypt_bytes(buf.getvalue(), aad=aad)
+            tmp.write_bytes(enc)
+        else:
+            torch.save(raw, str(tmp))
         os.replace(tmp, p)
         return p
 
     @classmethod
-    def load(cls, path: str | pathlib.Path) -> "UnifiedStateSnapshot":
+    def load(cls, path: str | pathlib.Path, *, crypto: Any = None, aad: bytes = b"") -> "UnifiedStateSnapshot":
         """Load snapshot safely with ``torch.load(..., weights_only=True)``."""
-        raw = torch.load(str(path), map_location="cpu", weights_only=True)
+        p = pathlib.Path(path)
+        if crypto is not None:
+            plain = crypto.decrypt_bytes(p.read_bytes(), aad=aad)
+            raw = torch.load(io.BytesIO(plain), map_location="cpu", weights_only=True)
+        else:
+            raw = torch.load(str(p), map_location="cpu", weights_only=True)
         if not isinstance(raw, dict) or raw.get("format") != "sinter-state-snapshot/v1":
             raise ValueError(f"Invalid UnifiedStateSnapshot format in {path}")
         return cls(
@@ -945,12 +957,14 @@ class InvisibleWarmupManager:
         *,
         max_ram_snapshots: int = 64,
         ssm_svd_rank: int | None = None,
+        crypto: Any = None,
         snapshot_fn: Callable[[Any, Any, Any, str], UnifiedStateSnapshot] | None = None,
     ) -> None:
         self.store = store
         self.cache_dir = pathlib.Path(cache_dir)
         self.max_ram_snapshots = max(1, int(max_ram_snapshots))
         self.ssm_svd_rank = ssm_svd_rank
+        self.crypto = crypto
         self.snapshot_fn = snapshot_fn
         self._engine = UnifiedStateSnapshotEngine()
         self._lock = threading.RLock()
@@ -1044,7 +1058,7 @@ class InvisibleWarmupManager:
             ref = self._lookup_existing_ref(ls.lesson_id, fp)
             if ref is not None and ref.sha256 == chash and pathlib.Path(ref.artifact_path).exists():
                 try:
-                    snap = UnifiedStateSnapshot.load(ref.artifact_path)
+                    snap = UnifiedStateSnapshot.load(ref.artifact_path, crypto=self.crypto)
                     self._put_ram(ls.lesson_id, snap)
                     warm_hits += 1
                     continue
@@ -1076,7 +1090,7 @@ class InvisibleWarmupManager:
                             ssm_svd_rank=self.ssm_svd_rank,
                         )
                     pt_path = out_dir / f"{ls.lesson_id}.pt"
-                    snap.save(pt_path)
+                    snap.save(pt_path, crypto=self.crypto)
                     self._save_ref(ls.lesson_id, fp, pt_path, chash)
                     self._put_ram(ls.lesson_id, snap)
                     with self._lock:
