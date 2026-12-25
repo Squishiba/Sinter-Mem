@@ -2,6 +2,30 @@
 
 All notable changes to **Sinter (`sinter-memory`)** are documented in this file.
 
+## v0.2.0 — Unified State-Snapshot, Tri-Mode Skills, Self-Tuning & Windows 98 Classic UI
+
+### Zero-Gradient Unified State-Snapshot & Invisible Load-Time Auto-Warmup (`state_snapshot.py`, `verify_cli.py`)
+- Added **Unified State-Snapshot** (`UnifiedStateSnapshot`, `UnifiedStateSnapshotEngine`): captures native Attention KV + Mamba-2/SSM recurrent states (`a_bar` cumulative decay) in a single zero-gradient forward pass (~30–400 ms/memory, compatible with quantized models).
+- Enforced stress-tested production invariants: **Ephemeral Clean-Branch** injection (0 multi-turn spillover), **Single-System-Block Delimiter Stripping** (`detect_system_delimiters` across Llama, Gemma, Mistral, Qwen, Nemotron, plus fallback) with exact positive RoPE shifts `delta = T_cur - start >= 0`, **Associative SSM State Monoid** (`S_out = a_bar * S_base + S_mem`), and optional FP16 truncated-SVD compression (`compress_ssm_svd`, 5.5× smaller Mamba-2 states).
+- Added **`InvisibleWarmupManager`** + `ModelFingerprint` (`compute_model_fingerprint`, `fingerprint_from_model_name`): non-blocking background warmup on model load prioritized by `pinned` and `fire_count`, warm disk reuse keyed by `(model_fingerprint, content_sha256)`, and targeted re-capture on edits.
+- Added **`sinter-verify` CLI** (`verify_cli.py`): runs the 7-test (or `--quick` 4-test) Unified State-Snapshot compatibility battery against any HuggingFace causal, multimodal, sliding-window, or Mamba-2 hybrid model.
+
+### Model-Scoped Memories (`store.py`, `lifecycle.py`, `engine.py`, `proxy.py`)
+- Added `model_scope` (`"all"` default vs. specific model ID/fingerprint) across `StoredLesson`, idempotent SQLite migration, `JsonlLessonStore`, `MemoryLifecycleManager.set_model_scope`, `SinterEngine.prepare_turn`, and `SinterOpenAIProxy` (`X-Sinter-Model` auto-detection & filtering).
+
+### Tri-Mode Skills (`universal_attn_memory/skills.py`)
+- Added `memory_type = "skill"` alongside `"behavior"` and `"exact_fact"`, with pure-stdlib `SKILL.md` YAML-frontmatter parser/serializer (`parse_skill_md`, `dump_skill_md`, `load_skills_dir` — zero PyYAML dependency).
+- Added `SkillRouter` with empirically validated sibling-free MIL gating (`fit_skill_gate_row`), **Three-Zone Routing** (`full` body / `maybe` 1-line hint / `0`-token `off`), `SKILL_SENSITIVITY_PRESETS` (`strict` `0.55/0.35`, `balanced` `0.42/0.28`, `lenient` `0.35/0.22`), explicit `/skill-name` escape hatch, **Top-`K` + token budget caps**, project scoping, **Schmitt-trigger multi-turn hysteresis**, and zero-GPU `route_text` fallback.
+- Added domain-aware Leave-One-Out install Gate Health Check (`check_skill_gate_health`, `SkillHealthReport`).
+
+### Two-Way User Self-Tuning (`lifecycle.py`, `store.py`, `engine.py`, `proxy.py`)
+- Added `record_miss(...)` (symmetric mirror of `record_pushback` with anchored positive BCE boost & `0.0` sibling drift) and `reset_tuning(...)` in `MemoryLifecycleManager`, persisted via idempotent SQLite migration (`miss_count`, `custom_threshold`).
+- Wired `SkillRouter` into `SinterEngine` (`add_skill`, `prepare_turn`) and `SinterOpenAIProxy` (`X-Sinter-Session`, `X-Sinter-Skill-Sensitivity`, `X-Sinter-Active-Skills`, `X-Sinter-Maybe-Skills`).
+
+### Windows 98 Classic Browser UI (`sinter-ui` / `demo/`)
+- Reskinned `demo/index.html` into a spacious, decluttered **Windows 98 Classic UI** (`14–15px` typography, calm 4-item toolbar with collapsible `Filters & Tools`, compact single-line Explorer rows, empty-state inspector until selected).
+- Added **`Skills`** type filter, `SKILL` badges, **`+ Skill`** (`SKILL.md` paste/import) & **`Export SKILL.md`**, **`Sensitivity: Strict | Balanced | Lenient`**, one-click **`Fire Less` / `Fire More` / `Reset`** self-tuning, and **`Applies to: All Models | This Model Only`** scoping.
+
 ## v0.1.0 — Initial Open-Source Release
 
 ### Core Architecture

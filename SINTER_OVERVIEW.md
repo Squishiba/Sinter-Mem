@@ -189,6 +189,7 @@ When a lesson is gated off ($g = -\infty$), $\ell_{\text{mem}} = -\infty$ and th
 | `universal_attn_memory/sinter_bin.py` & `c/sinter_ggml.h` | Portable `SNTR` v1 binary format (CRC32) and header-only C99/C++17 runtime for `llama.cpp` / `ggml`. |
 | `universal_attn_memory/scalable_index.py` | `IVFMIPSLessonIndex` (`exact_prune` & `nprobe`), `extract_latest_turn_windows`, `ActiveSlotSinterRuntime`. |
 | `universal_attn_memory/dual_mode.py` | `classify_memory_type`, `ExactFactStore`, `DualModeMemoryRouter`. |
+| `universal_attn_memory/skills.py` | Tri-Mode `SkillEntry`, pure-stdlib `SKILL.md` parser/dumper, `SkillRouter` (Three-Zone, Schmitt-trigger hysteresis, Top-`K`), and domain-aware `check_skill_gate_health`. |
 | `universal_attn_memory/relevance_gate.py` | Independent O(1) `LayerHiddenRelevanceGate` (`vector` & MIL `window_max`). |
 | `universal_attn_memory/memory_ball.py` & `consolidator.py` | `MemoryBall`, Bus AGC, `AnalyticProjectionConsolidator` (Löwdin + router-nullspace), `SetTransformerConsolidator`. |
 | `universal_attn_memory/lesson_writer.py` | Zero-dreaming Perceiver `LessonWriterHead` (`1.65–2.88 ms` CPU). |

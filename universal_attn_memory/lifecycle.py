@@ -40,6 +40,7 @@ if TYPE_CHECKING:
     from .dual_mode import ExactFactEntry
     from .engine import SinterEngine
     from .memory_ball import LessonSpec
+    from .skills import SkillRouter
     from .store import LessonStore
 
 LESSON_STATUSES: tuple[str, ...] = (
@@ -150,6 +151,9 @@ class LessonLifecycleRecord:
     project_id: str = "global"
     stability_turns: float = 30.0
     last_fired_turn: int = 0
+    miss_count: int = 0
+    custom_threshold: float | None = None
+    model_scope: str = "all"
     history: list[dict[str, Any]] = field(default_factory=list)
 
     def __post_init__(self) -> None:
@@ -159,10 +163,14 @@ class LessonLifecycleRecord:
             raise ValueError(f"Invalid status {self.status!r}; expected one of {LESSON_STATUSES}")
         if not self.project_id:
             self.project_id = "global"
+        if not self.model_scope:
+            self.model_scope = "all"
         self.created_at = float(self.created_at)
         self.last_fired_at = None if self.last_fired_at is None else float(self.last_fired_at)
         self.fire_count = int(self.fire_count)
         self.pushback_count = int(self.pushback_count)
+        self.miss_count = int(self.miss_count)
+        self.custom_threshold = None if self.custom_threshold is None else float(self.custom_threshold)
         self.pinned = bool(self.pinned)
         self.stability_turns = max(1e-6, float(self.stability_turns))
         self.last_fired_turn = max(0, int(self.last_fired_turn))
@@ -185,9 +193,12 @@ class LessonLifecycleRecord:
             "last_fired_at": self.last_fired_at,
             "fire_count": self.fire_count,
             "pushback_count": self.pushback_count,
+            "miss_count": self.miss_count,
+            "custom_threshold": self.custom_threshold,
             "superseded_by": self.superseded_by,
             "reason": self.reason,
             "project_id": self.project_id,
+            "model_scope": self.model_scope,
             "stability_turns": self.stability_turns,
             "last_fired_turn": self.last_fired_turn,
             "history": list(self.history),
@@ -202,6 +213,7 @@ class LessonLifecycleRecord:
         if status not in LESSON_STATUSES:
             status = "active"
         last_fired = obj.get("last_fired_at")
+        raw_ct = obj.get("custom_threshold")
         return cls(
             lesson_id=str(lid),
             status=status,
@@ -216,6 +228,9 @@ class LessonLifecycleRecord:
             project_id=str(obj.get("project_id") or "global"),
             stability_turns=float(obj.get("stability_turns", 30.0)),
             last_fired_turn=int(obj.get("last_fired_turn", 0)),
+            miss_count=int(obj.get("miss_count", 0)),
+            custom_threshold=(None if raw_ct is None else float(raw_ct)),
+            model_scope=str(obj.get("model_scope") or "all"),
             history=list(obj.get("history") or []),
         )
 
@@ -364,6 +379,28 @@ class MemoryLifecycleManager:
             )
             return rec
 
+    def set_model_scope(
+        self,
+        lesson_id: str,
+        model_scope: str,
+        *,
+        now: float | None = None,
+    ) -> LessonLifecycleRecord:
+        ts = _now_ts(now)
+        scope = str(model_scope or "all").strip() or "all"
+        with self._lock:
+            rec = self._ensure_record(lesson_id, now=ts)
+            old_scope = rec.model_scope
+            rec.model_scope = scope
+            rec._log("set_model_scope", now=ts, from_scope=old_scope, to_scope=scope)
+            self._sync_record_to_store(
+                rec,
+                event_type="set_model_scope",
+                detail={"from_scope": old_scope, "to_scope": scope},
+                ts=ts,
+            )
+            return rec
+
     def record_turn(self, project_id: str = "global", *, delta: int = 1) -> int:
         pid = str(project_id or "global")
         with self._lock:
@@ -399,6 +436,9 @@ class MemoryLifecycleManager:
             project_id=rec.project_id,
             stability_turns=rec.stability_turns,
             last_fired_turn=rec.last_fired_turn,
+            miss_count=rec.miss_count,
+            custom_threshold=rec.custom_threshold,
+            model_scope=rec.model_scope,
         )
         if event_type is not None:
             self.store.append_event(rec.lesson_id, event_type, detail=detail, ts=ts)
@@ -410,6 +450,7 @@ class MemoryLifecycleManager:
         memory_type: str = "behavior",
         pinned: bool = False,
         project_id: str | None = None,
+        model_scope: str | None = None,
         stability_turns: float | None = None,
         now: float | None = None,
         reason: str = "registered",
@@ -425,6 +466,8 @@ class MemoryLifecycleManager:
                     proj = self.get_project(project_id)
                     existing.project_id = proj.project_id
                     existing.last_fired_turn = proj.active_turns
+                if model_scope is not None:
+                    existing.model_scope = str(model_scope or "all").strip() or "all"
                 if stability_turns is not None:
                     existing.stability_turns = max(1e-6, float(stability_turns))
                 if existing.status != "active":
@@ -442,6 +485,7 @@ class MemoryLifecycleManager:
             pid = str(project_id or "global")
             proj = self.get_project(pid)
             stab = float(proj.initial_stability_turns if stability_turns is None else stability_turns)
+            mscope = str(model_scope or "all").strip() or "all"
             rec = LessonLifecycleRecord(
                 lesson_id=lesson_id,
                 status="active",
@@ -450,6 +494,7 @@ class MemoryLifecycleManager:
                 created_at=ts,
                 reason=str(reason),
                 project_id=proj.project_id,
+                model_scope=mscope,
                 stability_turns=stab,
                 last_fired_turn=proj.active_turns,
             )
@@ -550,17 +595,22 @@ class MemoryLifecycleManager:
         *,
         gate: LayerHiddenRelevanceGate | None,
         engine: "SinterEngine | None",
-    ) -> tuple[LayerHiddenRelevanceGate | None, bool]:
-        """Return ``(target_gate, is_behavior_runtime_gate)`` for ``lesson_id``."""
+        skill_router: "SkillRouter | None" = None,
+    ) -> tuple[LayerHiddenRelevanceGate | None, bool, "SkillRouter | None"]:
+        """Return ``(target_gate, is_behavior_runtime_gate, target_skill_router)``."""
+        eff_sr = skill_router if skill_router is not None else getattr(engine, "skill_router", None)
         if gate is not None and lesson_id in gate.entries:
             is_beh = bool(engine is not None and gate is engine.gate)
-            return gate, is_beh
+            sr_hit = eff_sr if (eff_sr is not None and gate is eff_sr.gate) else None
+            return gate, is_beh, sr_hit
         if engine is not None:
             if engine.gate is not None and lesson_id in engine.gate.entries:
-                return engine.gate, True
+                return engine.gate, True, None
             if engine.exact_fact_store is not None and lesson_id in engine.exact_fact_store.gate.entries:
-                return engine.exact_fact_store.gate, False
-        return None, False
+                return engine.exact_fact_store.gate, False, None
+        if eff_sr is not None and lesson_id in eff_sr.gate.entries:
+            return eff_sr.gate, False, eff_sr
+        return None, False, None
 
     def record_pushback(
         self,
@@ -569,8 +619,9 @@ class MemoryLifecycleManager:
         hidden_states: torch.Tensor | None = None,
         engine: "SinterEngine | None" = None,
         gate: LayerHiddenRelevanceGate | None = None,
+        skill_router: "SkillRouter | None" = None,
         tau_step: float = 0.06,
-        max_tau: float = 0.92,
+        max_tau: float = 0.85,
         quarantine_after: int = 3,
         neg_steps: int = 15,
         neg_lr: float = 0.25,
@@ -601,6 +652,8 @@ class MemoryLifecycleManager:
                 removed = False
                 if engine is not None:
                     removed = bool(engine.remove_lesson(lesson_id))
+                elif skill_router is not None:
+                    removed = bool(skill_router.remove_skill(lesson_id))
                 self._sync_record_to_store(
                     rec,
                     event_type="quarantined",
@@ -622,8 +675,8 @@ class MemoryLifecycleManager:
             neg_prob_before: float | None = None
             neg_prob_after: float | None = None
 
-            target_gate, is_beh = self._resolve_gate_and_engine_row(
-                lesson_id, gate=gate, engine=engine
+            target_gate, is_beh, target_sr = self._resolve_gate_and_engine_row(
+                lesson_id, gate=gate, engine=engine, skill_router=skill_router
             )
             if target_gate is not None:
                 entry = target_gate.entries[lesson_id]
@@ -674,11 +727,14 @@ class MemoryLifecycleManager:
                     metadata=(None if entry.metadata is None else dict(entry.metadata)),
                 )
                 target_gate.add_entry(updated)
+                rec.custom_threshold = new_threshold
                 if engine is not None:
                     if is_beh:
                         engine.index.add_lesson(updated)
                     elif engine.exact_fact_store is not None and lesson_id in engine.exact_fact_store.entries:
                         engine.exact_fact_store.entries[lesson_id].threshold = new_threshold
+                if target_sr is not None and lesson_id in target_sr.skills:
+                    target_sr.skills[lesson_id].tau_high = new_threshold
                 tightened = True
 
             ev_name = "tightened" if tightened else "pushback"
@@ -713,6 +769,189 @@ class MemoryLifecycleManager:
                 "new_threshold": new_threshold,
                 "neg_prob_before": neg_prob_before,
                 "neg_prob_after": neg_prob_after,
+            }
+
+    def record_miss(
+        self,
+        lesson_id: str,
+        *,
+        hidden_states: torch.Tensor | None = None,
+        engine: "SinterEngine | None" = None,
+        gate: LayerHiddenRelevanceGate | None = None,
+        skill_router: "SkillRouter | None" = None,
+        tau_step: float = 0.05,
+        min_tau: float = 0.15,
+        pos_steps: int = 15,
+        pos_lr: float = 0.25,
+        anchor_lambda: float = 1.0,
+        reason: str = "user_missed_fire",
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        """Symmetric mirror of ``record_pushback``: boost ONLY the offending row."""
+        ts = _now_ts(now)
+        with self._lock:
+            rec = self._ensure_record(lesson_id, now=ts)
+            rec.miss_count += 1
+
+            boosted = False
+            old_threshold: float | None = None
+            new_threshold: float | None = None
+            pos_prob_before: float | None = None
+            pos_prob_after: float | None = None
+
+            target_gate, is_beh, target_sr = self._resolve_gate_and_engine_row(
+                lesson_id, gate=gate, engine=engine, skill_router=skill_router
+            )
+            if target_gate is not None:
+                entry = target_gate.entries[lesson_id]
+                old_threshold = float(entry.threshold)
+                new_threshold = float(max(float(min_tau), old_threshold - float(tau_step)))
+                new_w = entry.weight.detach().to(device="cpu", dtype=torch.float32).clone()
+                new_b = float(entry.bias)
+
+                if hidden_states is not None:
+                    x_pos = _extract_negative_features_for_gate(target_gate, hidden_states)
+                    with torch.inference_mode(False):
+                        w_orig = new_w.clone()
+                        b_orig = torch.tensor(new_b, dtype=torch.float32)
+                        w_param = new_w.clone().requires_grad_(True)
+                        b_param = torch.tensor(new_b, dtype=torch.float32, requires_grad=True)
+                        with torch.no_grad():
+                            init_logits = x_pos @ w_param + b_param
+                            pos_prob_before = float(torch.sigmoid(init_logits.max()).item())
+                        lr = float(pos_lr)
+                        anc = float(anchor_lambda)
+                        for _ in range(max(0, int(pos_steps))):
+                            logits = x_pos @ w_param + b_param
+                            peak = logits.max()
+                            bce = F.binary_cross_entropy_with_logits(peak, torch.ones_like(peak))
+                            anchor = 0.5 * anc * ((w_param - w_orig) ** 2).sum() + 0.125 * anc * ((b_param - b_orig) ** 2)
+                            loss = bce + anchor
+                            loss.backward()
+                            with torch.no_grad():
+                                if w_param.grad is not None:
+                                    w_param -= lr * w_param.grad
+                                    w_param.grad.zero_()
+                                if b_param.grad is not None:
+                                    b_param -= lr * b_param.grad
+                                    b_param.grad.zero_()
+                        with torch.no_grad():
+                            final_logits = x_pos @ w_param + b_param
+                            pos_prob_after = float(torch.sigmoid(final_logits.max()).item())
+                        new_w = w_param.detach().clone()
+                        new_b = float(b_param.detach().item())
+
+                updated = LessonGateEntry(
+                    lesson_id=entry.lesson_id,
+                    weight=new_w,
+                    bias=new_b,
+                    threshold=new_threshold,
+                    gain_active=entry.gain_active,
+                    layer_id=entry.layer_id,
+                    metadata=(None if entry.metadata is None else dict(entry.metadata)),
+                )
+                target_gate.add_entry(updated)
+                rec.custom_threshold = new_threshold
+                if engine is not None:
+                    if is_beh:
+                        engine.index.add_lesson(updated)
+                    elif engine.exact_fact_store is not None and lesson_id in engine.exact_fact_store.entries:
+                        engine.exact_fact_store.entries[lesson_id].threshold = new_threshold
+                if target_sr is not None and lesson_id in target_sr.skills:
+                    target_sr.skills[lesson_id].tau_high = new_threshold
+                boosted = True
+
+            rec._log(
+                "miss_boost",
+                now=ts,
+                reason=reason,
+                miss_count=rec.miss_count,
+                old_threshold=old_threshold,
+                new_threshold=new_threshold,
+            )
+            self._sync_record_to_store(
+                rec,
+                event_type="miss_boost",
+                detail={
+                    "reason": reason,
+                    "miss_count": rec.miss_count,
+                    "old_threshold": old_threshold,
+                    "new_threshold": new_threshold,
+                },
+                ts=ts,
+            )
+            return {
+                "lesson_id": lesson_id,
+                "action": "miss_boosted" if boosted else "miss_recorded",
+                "status": rec.status,
+                "miss_count": rec.miss_count,
+                "old_threshold": old_threshold,
+                "new_threshold": new_threshold,
+                "pos_prob_before": pos_prob_before,
+                "pos_prob_after": pos_prob_after,
+            }
+
+    def reset_tuning(
+        self,
+        lesson_id: str,
+        *,
+        default_threshold: float | None = None,
+        engine: "SinterEngine | None" = None,
+        gate: LayerHiddenRelevanceGate | None = None,
+        skill_router: "SkillRouter | None" = None,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        """Reset a lesson/skill threshold back to its default and clear ``custom_threshold``."""
+        ts = _now_ts(now)
+        with self._lock:
+            rec = self._ensure_record(lesson_id, now=ts)
+            target_gate, is_beh, target_sr = self._resolve_gate_and_engine_row(
+                lesson_id, gate=gate, engine=engine, skill_router=skill_router
+            )
+            if default_threshold is None:
+                eff_default = 0.42 if (rec.memory_type == "skill" or target_sr is not None) else 0.50
+            else:
+                eff_default = float(default_threshold)
+            rec.custom_threshold = None
+            old_threshold: float | None = None
+            if target_gate is not None:
+                entry = target_gate.entries[lesson_id]
+                old_threshold = float(entry.threshold)
+                updated = LessonGateEntry(
+                    lesson_id=entry.lesson_id,
+                    weight=entry.weight.clone(),
+                    bias=entry.bias,
+                    threshold=eff_default,
+                    gain_active=entry.gain_active,
+                    layer_id=entry.layer_id,
+                    metadata=(None if entry.metadata is None else dict(entry.metadata)),
+                )
+                target_gate.add_entry(updated)
+                if engine is not None:
+                    if is_beh:
+                        engine.index.add_lesson(updated)
+                    elif engine.exact_fact_store is not None and lesson_id in engine.exact_fact_store.entries:
+                        engine.exact_fact_store.entries[lesson_id].threshold = eff_default
+            if target_sr is not None and lesson_id in target_sr.skills:
+                target_sr.skills[lesson_id].tau_high = None
+            rec._log(
+                "tuning_reset",
+                now=ts,
+                old_threshold=old_threshold,
+                new_threshold=eff_default,
+            )
+            self._sync_record_to_store(
+                rec,
+                event_type="tuning_reset",
+                detail={"old_threshold": old_threshold, "new_threshold": eff_default},
+                ts=ts,
+            )
+            return {
+                "lesson_id": lesson_id,
+                "action": "tuning_reset",
+                "old_threshold": old_threshold,
+                "new_threshold": eff_default,
+                "custom_threshold": None,
             }
 
     def _transition(

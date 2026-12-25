@@ -25,6 +25,8 @@ import urllib.request
 
 from .auto_mint import build_distill_prompt, make_openai_distill_fn, parse_distill_response
 from .lifecycle import MemoryLifecycleManager
+from .skills import SKILL_SENSITIVITY_PRESETS, SkillEntry, SkillRouter
+from .state_snapshot import fingerprint_from_model_name
 from .store import SQLiteLessonStore, StoredLesson
 
 _WORD_RE = re.compile(r"[a-z0-9_]+")
@@ -182,7 +184,12 @@ class SinterOpenAIProxy:
         self.upstream_base = config.upstream_url.rstrip("/")
         self.store = SQLiteLessonStore(config.db_path)
         self.lifecycle = MemoryLifecycleManager(store=self.store)
+        self.skill_router = SkillRouter(feature_dim=1, sensitivity="balanced")
         self.router_fn = router_fn if router_fn is not None else default_keyword_router
+        self.current_model_id: str = str(config.model_id or "")
+        self.current_model_fingerprint: str = (
+            fingerprint_from_model_name(self.current_model_id) if self.current_model_id else ""
+        )
         self._lock = threading.RLock()
         self._auto_mint_threads: list[threading.Thread] = []
 
@@ -279,16 +286,72 @@ class SinterOpenAIProxy:
                 out_payload.pop("extra_body", None)
 
         user_text = _extract_latest_user_text(out_payload)
-        req_model = str(out_payload.get("model") or self.config.model_id or "")
+        hdr_model = headers.get("X-Sinter-Model") if headers is not None else None
+        req_model = str((hdr_model or out_payload.get("model") or self.current_model_id or self.config.model_id or "")).strip()
+        if req_model:
+            with self._lock:
+                self.current_model_id = req_model
+                self.current_model_fingerprint = fingerprint_from_model_name(req_model)
+        cur_model_fp = self.current_model_fingerprint
+        raw_sess = headers.get("X-Sinter-Session") if headers is not None else None
+        session_id = str(raw_sess or "default").strip() or "default"
+        raw_sens = headers.get("X-Sinter-Skill-Sensitivity") if headers is not None else None
+        sens_override = (
+            str(raw_sens).strip().lower()
+            if (raw_sens and str(raw_sens).strip().lower() in SKILL_SENSITIVITY_PRESETS)
+            else None
+        )
 
         with self._lock:
             self.lifecycle.record_turn(project_id)
-            scoped_lessons = self.store.list_lessons(
+            raw_scoped = self.store.list_lessons(
                 status="active",
                 project_id=project_id,
                 include_global=True,
             )
-            matched = self.router_fn(user_text, scoped_lessons) if user_text else []
+            if req_model:
+                scoped_lessons = [
+                    ls for ls in raw_scoped
+                    if ls.model_scope in ("all", req_model, cur_model_fp)
+                ]
+            else:
+                scoped_lessons = raw_scoped
+            skill_lessons = [ls for ls in scoped_lessons if ls.memory_type == "skill"]
+            non_skill_lessons = [ls for ls in scoped_lessons if ls.memory_type != "skill"]
+            matched = self.router_fn(user_text, non_skill_lessons) if user_text else []
+
+            # Hydrate active skill entries into SkillRouter (preserving hysteresis latches).
+            live_skill_ids = {ls.lesson_id for ls in skill_lessons}
+            for stale_sid in list(self.skill_router.skills.keys()):
+                if stale_sid not in live_skill_ids:
+                    self.skill_router.skills.pop(stale_sid, None)
+            for ls in skill_lessons:
+                meta = ls.metadata or {}
+                entry = SkillEntry(
+                    skill_id=ls.lesson_id,
+                    name=str(meta.get("name") or ls.lesson_id),
+                    description=str(meta.get("description") or ""),
+                    body=ls.rule,
+                    triggers=list(ls.applicable),
+                    near_misses=list(ls.near_miss),
+                    project_id=ls.project_id,
+                    explicit_aliases=[str(x) for x in (meta.get("explicit_aliases") or meta.get("aliases") or [])],
+                    tau_high=(ls.custom_threshold if ls.custom_threshold is not None else (None if meta.get("tau_high") is None else float(meta["tau_high"]))),
+                    tau_maybe=(None if meta.get("tau_maybe") is None else float(meta["tau_maybe"])),
+                    pinned=ls.pinned,
+                )
+                self.skill_router.skills[entry.skill_id] = entry
+            skill_res = (
+                self.skill_router.route_text(
+                    user_text,
+                    project_id=project_id,
+                    session_id=session_id,
+                    allowed_skill_ids=list(live_skill_ids),
+                    sensitivity=sens_override,
+                )
+                if (user_text and skill_lessons)
+                else None
+            )
 
         active_behaviors: list[StoredLesson] = []
         active_facts: list[StoredLesson] = []
@@ -300,6 +363,10 @@ class SinterOpenAIProxy:
 
         blocks: list[str] = []
         fired_ids: list[str] = []
+
+        if skill_res is not None and skill_res.injected_text:
+            blocks.append(skill_res.injected_text)
+            fired_ids.extend(skill_res.full_skill_ids)
 
         if active_facts:
             lines = ["[Verified Memory]"]
@@ -360,8 +427,11 @@ class SinterOpenAIProxy:
 
         diag_headers = {
             "X-Sinter-Project": project_id,
+            "X-Sinter-Model": req_model,
             "X-Sinter-Active-Behaviors": ",".join(behavior_header_ids),
             "X-Sinter-Active-Facts": ",".join(ls.lesson_id for ls in active_facts),
+            "X-Sinter-Active-Skills": ("" if skill_res is None else ",".join(skill_res.full_skill_ids)),
+            "X-Sinter-Maybe-Skills": ("" if skill_res is None else ",".join(skill_res.maybe_skill_ids)),
         }
         return out_payload, diag_headers
 
@@ -414,6 +484,17 @@ def _make_handler(proxy: SinterOpenAIProxy) -> type[BaseHTTPRequestHandler]:
                 try:
                     with urllib.request.urlopen(req, timeout=proxy.config.timeout_s) as resp:
                         raw = resp.read()
+                        try:
+                            parsed = json.loads(raw.decode("utf-8"))
+                            data_list = parsed.get("data") if isinstance(parsed, dict) else None
+                            if isinstance(data_list, list) and data_list and isinstance(data_list[0], dict) and data_list[0].get("id"):
+                                with proxy._lock:
+                                    mid = str(data_list[0]["id"]).strip()
+                                    if mid and not proxy.current_model_id:
+                                        proxy.current_model_id = mid
+                                        proxy.current_model_fingerprint = fingerprint_from_model_name(mid)
+                        except Exception:
+                            pass
                         self.send_response(resp.status)
                         self.send_header("Content-Type", resp.headers.get("Content-Type", "application/json"))
                         self.send_header("Content-Length", str(len(raw)))

@@ -19,6 +19,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.request
 
 import torch
@@ -180,7 +181,7 @@ def test_db_manager_endpoints_file_wal():
             assert "?tab=cinema|lab|db" in html and 'id="tabDbBtn"' in html and 'id="viewDb"' in html
             assert "?mode=simple|advanced" in html and 'id="uiModeSimpleBtn"' in html and 'id="uiModeAdvBtn"' in html
             assert "sinter_ui_mode" in html and "advanced-mode" in html
-            for bad_glyph in ("\u23ee", "\u23f8", "\u23ed", "\u274c", "\u2715"):
+            for bad_glyph in ("\u23ee", "\u23f8", "\u23ed", "\u274c", "\u2715", "\U0001f9ea", "\u25b8"):
                 assert bad_glyph not in html, f"Disallowed tofu glyph found: {bad_glyph!r}"
 
             _, raw_st = _http_get(f"{base}/api/state")
@@ -425,8 +426,253 @@ def test_ball7_ckpt_preload_export():
     print("[PASS] test_ball7_ckpt_preload_export (7/7 0o644 <sha256>.pt artifacts verified)")
 
 
+def test_skills_and_self_tuning_endpoints():
+    with tempfile.TemporaryDirectory() as tmp:
+        db_path = pathlib.Path(tmp) / "skills.db"
+        state = ConsoleState(mock=True, db_path=db_path, default_tab="db", brand_name="Sinter Skills Test")
+        httpd = build_server("127.0.0.1", 0, state)
+        port = httpd.server_address[1]
+        base = f"http://127.0.0.1:{port}"
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        try:
+            # 1. HTML hygiene & v0.2.0 controls
+            code, html = _http_get(f"{base}/")
+            assert code == 200
+            assert "https://" not in html and "http://" not in html
+            for bad_glyph in ("\u23ee", "\u23f8", "\u23ed", "\u274c", "\u2715", "\U0001f9ea", "\u25b8"):
+                assert bad_glyph not in html, f"Disallowed tofu glyph found: {bad_glyph!r}"
+            for needle in ("Fire Less", "Fire More", "Strict", "Balanced", "Lenient", "SKILL.md"):
+                assert needle in html, f"Missing UI text: {needle!r}"
+
+            # 2. Import SKILL.md & Export SKILL.md round-trip
+            skill_md = (
+                "---\n"
+                "skill_id: pcb-bringup\n"
+                "name: PCB Bring-up\n"
+                "description: Safe first power-on checklist for new PCBs\n"
+                "triggers:\n"
+                "  - new board bring-up\n"
+                "  - first power on pcb\n"
+                "near_misses:\n"
+                "  - python web server\n"
+                "aliases:\n"
+                "  - bringup\n"
+                "---\n"
+                "1. Check continuity between VCC and GND.\n"
+                "2. Limit bench supply current to 100 mA.\n"
+            )
+            _, imp = _http_post(f"{base}/api/db/import_skill_md", {"markdown": skill_md, "project_id": "global"})
+            assert imp["ok"] is True
+            assert imp["lesson"]["lesson_id"] == "pcb-bringup"
+            assert imp["lesson"]["memory_type"] == "skill"
+            assert imp["counts"]["skill"] == 1
+            assert imp["lesson"]["effective_threshold"] == 0.42
+            assert imp["lesson"]["custom_threshold"] is None
+
+            with urllib.request.urlopen(f"{base}/api/db/export_skill_md?id=pcb-bringup", timeout=10.0) as resp:
+                assert resp.status == 200
+                assert "text/markdown" in resp.headers.get("Content-Type", "")
+                exp_md = resp.read().decode("utf-8")
+            assert "skill_id: pcb-bringup" in exp_md
+            assert "Check continuity between VCC and GND." in exp_md
+
+            # 404 for unknown skill export
+            try:
+                _http_get(f"{base}/api/db/export_skill_md?id=does-not-exist")
+                raise AssertionError("Expected 404 for unknown skill")
+            except urllib.error.HTTPError as exc:
+                assert exc.code == 404
+
+            # 3. Skill sensitivity presets: strict -> lenient -> balanced
+            for preset, exp_tau in (("strict", 0.55), ("lenient", 0.35), ("balanced", 0.42)):
+                _, sres = _http_post(f"{base}/api/db/skill_sensitivity", {"preset": preset})
+                assert sres["ok"] is True and sres["preset"] == preset
+                assert sres["state"]["skill_sensitivity"] == preset
+                assert "skill_sensitivity_presets" in sres["state"]
+                _, raw_l = _http_get(f"{base}/api/db/lessons?memory_type=skill")
+                sk = json.loads(raw_l)["lessons"][0]
+                assert abs(sk["effective_threshold"] - exp_tau) < 1e-6
+
+            # 4. Self-tuning: fire_more -> fire_less (x2, never quarantines!) -> reset_tuning
+            _, fm = _http_post(f"{base}/api/db/action", {"lesson_id": "pcb-bringup", "action": "fire_more"})
+            assert fm["lesson"]["miss_count"] == 1
+            assert abs(fm["lesson"]["custom_threshold"] - 0.37) < 1e-6
+            assert fm["lesson"]["status"] == "active"
+
+            _, fl1 = _http_post(f"{base}/api/db/action", {"lesson_id": "pcb-bringup", "action": "fire_less"})
+            assert abs(fl1["lesson"]["custom_threshold"] - 0.42) < 1e-6
+            for _ in range(4):
+                _, flx = _http_post(f"{base}/api/db/action", {"lesson_id": "pcb-bringup", "action": "fire_less"})
+            assert flx["lesson"]["status"] == "active"  # gentle nudge must NOT auto-quarantine!
+            assert abs(flx["lesson"]["custom_threshold"] - 0.62) < 1e-6
+
+            # Persistence check via fresh SQLiteLessonStore read
+            assert abs(state.store.get("pcb-bringup").custom_threshold - 0.62) < 1e-6
+            assert state.store.get("pcb-bringup").miss_count == 1
+
+            _, rt = _http_post(f"{base}/api/db/action", {"lesson_id": "pcb-bringup", "action": "reset_tuning"})
+            assert rt["lesson"]["custom_threshold"] is None
+            assert abs(rt["lesson"]["effective_threshold"] - 0.42) < 1e-6
+            assert state.store.get("pcb-bringup").custom_threshold is None
+
+            # 5. Non-skill gentle tuning works too
+            _, m_fm = _http_post(f"{base}/api/db/action", {"lesson_id": "HW-01", "action": "fire_more"})
+            assert abs(m_fm["lesson"]["custom_threshold"] - 0.45) < 1e-6
+            _, m_rt = _http_post(f"{base}/api/db/action", {"lesson_id": "HW-01", "action": "reset_tuning"})
+            assert m_rt["lesson"]["custom_threshold"] is None
+
+            # 6. /api/chat skill routing (match vs unrelated 0-token miss)
+            _, c_hit = _http_post(f"{base}/api/chat", {
+                "message": "Help me do a new board bring-up on my PCB",
+                "mode": "compare",
+                "project_id": "global",
+            })
+            assert "pcb-bringup" in c_hit["active_skills"]
+            assert c_hit["skill_tokens"] > 0
+            assert "Check continuity" in c_hit["skill_injected_text"]
+
+            _, c_miss = _http_post(f"{base}/api/chat", {
+                "message": "Write a python web server returning JSON",
+                "mode": "compare",
+                "project_id": "global",
+            })
+            assert c_miss["active_skills"] == []
+            assert c_miss["skill_tokens"] == 0
+            assert c_miss["skill_injected_text"] == ""
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+            state.store.close()
+
+    print("[PASS] test_skills_and_self_tuning_endpoints (SKILL.md round-trip, sensitivity, fire_less/more/reset, chat routing)")
+
+
+def test_model_scoped_memories_endpoints():
+    with tempfile.TemporaryDirectory() as tmp:
+        db_path = pathlib.Path(tmp) / "model_scope.db"
+        state = ConsoleState(
+            mock=True,
+            model="active-model-v1",
+            db_path=db_path,
+            default_tab="db",
+            brand_name="Sinter Model Scope Test",
+        )
+        httpd = build_server("127.0.0.1", 0, state)
+        port = httpd.server_address[1]
+        base = f"http://127.0.0.1:{port}"
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        try:
+            # 1. HTML hygiene & UI selectors
+            code, html = _http_get(f"{base}/")
+            assert code == 200
+            assert "https://" not in html and "http://" not in html
+            for bad_glyph in ("\u23ee", "\u23f8", "\u23ed", "\u274c", "\u2715", "\U0001f9ea", "\u25b8"):
+                assert bad_glyph not in html, f"Disallowed tofu glyph found: {bad_glyph!r}"
+            for needle in ("All Models", "This Model Only", "Compatible Only", "Model-only", "dbInspModelScope", "dbNewModelScope", "dbModelFilterPill"):
+                assert needle in html, f"Missing UI marker: {needle!r}"
+
+            # 2. active_model_id exposed in /api/state and /api/db/lessons
+            _, raw_st = _http_get(f"{base}/api/state")
+            assert json.loads(raw_st)["active_model_id"] == "active-model-v1"
+
+            _, raw_all0 = _http_get(f"{base}/api/db/lessons")
+            all0 = json.loads(raw_all0)
+            assert all0["active_model_id"] == "active-model-v1"
+            assert all(l["model_scope"] == "all" for l in all0["lessons"])
+
+            # 3. Upsert memories with "all", active model, and "other-model"
+            _, u_all = _http_post(f"{base}/api/db/upsert", {
+                "lesson_id": "MS-ALL",
+                "rule": "Use cobalt widget formatting everywhere.",
+                "model_scope": "all",
+            })
+            assert u_all["lesson"]["model_scope"] == "all"
+
+            _, u_cur = _http_post(f"{base}/api/db/upsert", {
+                "lesson_id": "MS-CUR",
+                "rule": "Use zephyr token guard on active model.",
+                "model_scope": "active-model-v1",
+            })
+            assert u_cur["lesson"]["model_scope"] == "active-model-v1"
+
+            _, u_other = _http_post(f"{base}/api/db/upsert", {
+                "lesson_id": "MS-OTHER",
+                "rule": "Use crimson override exclusively on other model.",
+                "model_scope": "other-model",
+            })
+            assert u_other["lesson"]["model_scope"] == "other-model"
+
+            # Skill scoped to other-model should also be isolated on /api/chat
+            _, u_sk_other = _http_post(f"{base}/api/db/upsert", {
+                "lesson_id": "SK-OTHER",
+                "rule": "Other-model-only skill",
+                "memory_type": "skill",
+                "triggers": ["emerald diagnostic ritual"],
+                "body": "Run other-model diagnostic steps.",
+                "model_scope": "other-model",
+            })
+            assert u_sk_other["lesson"]["model_scope"] == "other-model"
+
+            # 4. model_fingerprint filtering on GET /api/db/lessons
+            _, raw_comp = _http_get(f"{base}/api/db/lessons?model_fingerprint=active-model-v1")
+            comp_ids = {l["lesson_id"] for l in json.loads(raw_comp)["lessons"]}
+            assert "MS-ALL" in comp_ids and "MS-CUR" in comp_ids
+            assert "MS-OTHER" not in comp_ids and "SK-OTHER" not in comp_ids
+
+            _, raw_other = _http_get(f"{base}/api/db/lessons?model_fingerprint=other-model")
+            other_ids = {l["lesson_id"] for l in json.loads(raw_other)["lessons"]}
+            assert "MS-ALL" in other_ids and "MS-OTHER" in other_ids and "SK-OTHER" in other_ids
+            assert "MS-CUR" not in other_ids
+
+            # Search + model_fingerprint combined
+            _, raw_sc = _http_get(f"{base}/api/db/lessons?q=crimson&model_fingerprint=active-model-v1")
+            assert json.loads(raw_sc)["lessons"] == []
+            _, raw_so = _http_get(f"{base}/api/db/lessons?q=crimson&model_fingerprint=other-model")
+            assert [l["lesson_id"] for l in json.loads(raw_so)["lessons"]] == ["MS-OTHER"]
+
+            # 5. /api/chat isolation: active + all fire, other-model memory & skill do NOT fire
+            _, r_chat_hit = _http_post(f"{base}/api/chat", {
+                "message": "Please apply cobalt widget formatting and zephyr token guard.",
+                "mode": "on",
+            })
+            assert "MS-ALL" in r_chat_hit["active_lesson_ids"]
+            assert "MS-CUR" in r_chat_hit["active_lesson_ids"]
+
+            _, r_chat_iso = _http_post(f"{base}/api/chat", {
+                "message": "Please apply crimson override and emerald diagnostic ritual.",
+                "mode": "on",
+            })
+            assert "MS-OTHER" not in r_chat_iso["active_lesson_ids"]
+            assert "SK-OTHER" not in r_chat_iso["active_skills"]
+
+            # 6. Updating existing lesson's model_scope calls lifecycle.set_model_scope
+            _, u_move = _http_post(f"{base}/api/db/upsert", {
+                "lesson_id": "MS-OTHER",
+                "rule": "Use crimson override exclusively on other model.",
+                "model_scope": "active-model-v1",
+            })
+            assert u_move["lesson"]["model_scope"] == "active-model-v1"
+            _, raw_ev = _http_get(f"{base}/api/db/events?lesson_id=MS-OTHER&limit=20")
+            assert "set_model_scope" in [e["event_type"] for e in json.loads(raw_ev)["events"]]
+            _, r_chat_after = _http_post(f"{base}/api/chat", {
+                "message": "Please apply crimson override.",
+                "mode": "on",
+            })
+            assert "MS-OTHER" in r_chat_after["active_lesson_ids"]
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+            state.store.close()
+
+    print("[PASS] test_model_scoped_memories_endpoints (model_scope upsert, fingerprint filter, chat isolation, set_model_scope)")
+
+
 if __name__ == "__main__":
     test_demo_console_end_to_end()
     test_ball7_ckpt_preload_export()
     test_db_manager_endpoints_file_wal()
+    test_skills_and_self_tuning_endpoints()
+    test_model_scoped_memories_endpoints()
     print("\nALL_DEMO_CONSOLE_CPU_TESTS_PASSED")

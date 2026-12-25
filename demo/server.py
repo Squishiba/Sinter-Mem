@@ -3,9 +3,9 @@
 """Glass-Box Memory Console — zero-dependency stdlib HTTP server.
 
 Works offline (--mock) or live against any OpenAI-compatible vLLM server with
-Q-C attention-memory support (e.g. :8123 Qwen4-35B FULL_DECODE_ONLY):
+Q-C attention-memory support (e.g. :8000 Qwen4-35B FULL_DECODE_ONLY):
   python3 demo/server.py --mock --port 8765
-  python3 demo/server.py --vllm-url http://127.0.0.1:8123 --model qwen4-35b \
+  python3 demo/server.py --vllm-url http://127.0.0.1:8000 --model qwen4-35b \
       --ball7-ckpt /path/to/ball7_peak_and_banks.pt \
       --artifact-dir /path/to/qc_artifacts --port 8765
 """
@@ -59,6 +59,14 @@ from universal_attn_memory.lifecycle import (
     MemoryLifecycleManager,
     ProjectConfig,
     compute_retention,
+)
+from universal_attn_memory.relevance_gate import LessonGateEntry
+from universal_attn_memory.skills import (
+    SKILL_SENSITIVITY_PRESETS,
+    SkillEntry,
+    SkillRouter,
+    dump_skill_md,
+    parse_skill_md,
 )
 from universal_attn_memory.store import (
     CompiledArtifactRef,
@@ -381,7 +389,7 @@ class ConsoleState:
         self,
         *,
         mock: bool = False,
-        vllm_url: str = "http://127.0.0.1:8123",
+        vllm_url: str = "http://127.0.0.1:8000",
         model: str = "qwen4-35b",
         layer_id: int = DEFAULT_LAYER_ID,
         hidden_dim: int = DEFAULT_HIDDEN_DIM,
@@ -400,6 +408,7 @@ class ConsoleState:
         self.mock = bool(mock)
         self.vllm_url = vllm_url.rstrip("/")
         self.model = str(model)
+        self.active_model_id = str(getattr(self, "vllm_model", None) or self.model or "mock-model").strip() or "mock-model"
         self.layer_id = int(layer_id)
         self.hidden_dim = int(hidden_dim)
         self.artifact_dir = pathlib.Path(artifact_dir) if artifact_dir else None
@@ -420,6 +429,7 @@ class ConsoleState:
         self.db_path = resolved_db
         self.store = SQLiteLessonStore(resolved_db)
         self.lifecycle = MemoryLifecycleManager(store=self.store, load_from_store=True)
+        self.skill_router = SkillRouter(feature_dim=self.hidden_dim, sensitivity="balanced")
 
         self.lessons: dict[str, ConsoleLesson] = {}
         self._precompiled_banks: dict[str, tuple[str, str, int]] = {}
@@ -582,10 +592,67 @@ class ConsoleState:
             self.store.append_event(les.lesson_id, event_type, detail=detail or {})
         return self.store.get(les.lesson_id) or stored
 
+    @staticmethod
+    def _parse_str_list(val: Any) -> list[str]:
+        if val is None:
+            return []
+        if isinstance(val, (list, tuple)):
+            return [str(x).strip() for x in val if str(x).strip()]
+        return [p.strip() for p in re.split(r"[,;\n]+", str(val)) if p.strip()]
+
+    def _skill_entry_from_stored(self, sl: StoredLesson) -> SkillEntry:
+        meta = dict(sl.metadata or {})
+        name = str(meta.get("name") or sl.lesson_id)
+        desc = str(meta.get("description") or sl.rule or "")
+        body = str(meta.get("body") or sl.rule or "")
+        triggers = self._parse_str_list(meta.get("triggers") if "triggers" in meta else sl.applicable)
+        near_misses = self._parse_str_list(meta.get("near_misses") if "near_misses" in meta else sl.near_miss)
+        aliases = self._parse_str_list(
+            meta.get("explicit_aliases") if "explicit_aliases" in meta else meta.get("aliases")
+        )
+        known = {"name", "description", "body", "triggers", "near_misses", "explicit_aliases", "aliases"}
+        extra_meta = {k: v for k, v in meta.items() if k not in known}
+        return SkillEntry(
+            skill_id=sl.lesson_id,
+            name=name,
+            description=desc,
+            body=body,
+            triggers=triggers,
+            near_misses=near_misses,
+            project_id=sl.project_id or "global",
+            explicit_aliases=aliases,
+            tau_high=(None if sl.custom_threshold is None else float(sl.custom_threshold)),
+            pinned=bool(sl.pinned),
+            metadata=extra_meta,
+        )
+
+    def _sync_skill_router_entry(self, sl: StoredLesson) -> None:
+        if sl.memory_type != "skill" or sl.status != "active":
+            self.skill_router.remove_skill(sl.lesson_id)
+            return
+        entry = self._skill_entry_from_stored(sl)
+        preset_tau = SKILL_SENSITIVITY_PRESETS[self.skill_router.sensitivity]["tau_high"]
+        eff_tau = float(sl.custom_threshold if sl.custom_threshold is not None else preset_tau)
+        ge = (
+            LessonGateEntry(
+                lesson_id=entry.skill_id,
+                weight=torch.zeros(self.skill_router.feature_dim, dtype=torch.float32),
+                bias=0.0,
+                threshold=eff_tau,
+                gain_active=0.0,
+                metadata={"memory_type": "skill", "skill_id": entry.skill_id},
+            )
+            if HAS_TORCH
+            else None
+        )
+        self.skill_router.add_skill(entry, gate_entry=ge)
+
     def _hydrate_active_from_store(self) -> None:
         for sl in self.store.list_lessons(status="active"):
             if sl.lesson_id not in self.lessons:
                 self.lessons[sl.lesson_id] = self._console_lesson_from_stored(sl)
+            if sl.memory_type == "skill":
+                self._sync_skill_router_entry(sl)
 
     def _preload_default_demo_lessons(self) -> None:
         for lid in ("HW-01", "SC2-31", "SC2-51", "MK2-05"):
@@ -1096,6 +1163,7 @@ class ConsoleState:
             force_ids = [str(x) for x in force_ids]
         enable_auto_mint = bool(req.get("enable_auto_mint", False))
         project_id = str(req.get("project_id", "global") or "global").strip() or "global"
+        session_id = str(req.get("session_id", "default") or "default").strip() or "default"
 
         # Step A: Stage-1 Admission check
         adm = _heuristic_admission(message, threshold=self.admission_threshold)
@@ -1109,10 +1177,13 @@ class ConsoleState:
                 status="active",
                 project_id=project_id,
                 include_global=True,
+                model_fingerprint=self.active_model_id,
             )
             allowed_ids = {r.lesson_id for r in scoped_rows}
+            allowed_skill_ids = [r.lesson_id for r in scoped_rows if r.memory_type == "skill"]
 
-        # Step B: Per-lesson relevance gate evaluation + Bus AGC
+        # Step B: Per-lesson relevance gate evaluation + Bus AGC + Tri-Mode Skill routing
+        skill_res = None
         with self._lock:
             gates, active_lessons, agc_shift = self._score_gates(
                 message,
@@ -1120,8 +1191,20 @@ class ConsoleState:
                 allowed_lesson_ids=allowed_ids,
             )
             active_ids = [l.lesson_id for l in active_lessons]
-            if active_ids:
-                self.lifecycle.record_fire(active_ids, project_id=project_id)
+            if mode in ("on", "compare") and allowed_skill_ids:
+                skill_res = self.skill_router.route_text(
+                    message,
+                    project_id=project_id,
+                    session_id=session_id,
+                    allowed_skill_ids=allowed_skill_ids,
+                )
+            fire_ids = list(active_ids)
+            if skill_res is not None and skill_res.full_skill_ids:
+                for sid in skill_res.full_skill_ids:
+                    if sid not in fire_ids:
+                        fire_ids.append(sid)
+            if fire_ids:
+                self.lifecycle.record_fire(fire_ids, project_id=project_id)
 
         # Step C: Generation (zero system prompt!)
         gen_fn = self._generate_mock if self.mock else self._generate_live
@@ -1161,6 +1244,14 @@ class ConsoleState:
             "admission": adm,
             "gates": gates,
             "active_lesson_ids": [l.lesson_id for l in active_lessons],
+            "active_skills": (list(skill_res.full_skill_ids) if skill_res is not None else []),
+            "maybe_skills": (list(skill_res.maybe_skill_ids) if skill_res is not None else []),
+            "skill_probs": (
+                {k: round(float(v), 4) for k, v in skill_res.probs.items()}
+                if skill_res is not None else {}
+            ),
+            "skill_tokens": (int(skill_res.estimated_tokens) if skill_res is not None else 0),
+            "skill_injected_text": (skill_res.injected_text if skill_res is not None else ""),
             "bus_agc_shift": round(agc_shift, 4),
             "reply_off": resp_off,
             "reply_on": resp_on,
@@ -1179,6 +1270,7 @@ class ConsoleState:
                 raise KeyError(f"Unknown lesson_id={lid!r}")
             if req.get("delete"):
                 self.lessons.pop(lid)
+                self.skill_router.remove_skill(lid)
                 self.lifecycle.archive(lid, reason="removed_from_rack")
                 self._persist_jsonl()
                 return {"deleted": lid, "state": self.get_state()}
@@ -1229,16 +1321,96 @@ class ConsoleState:
         d = sl.to_dict()
         rec = self.lifecycle.records.get(sl.lesson_id) or sl.to_lifecycle_record()
         proj = self.lifecycle.get_project(sl.project_id)
+        meta = dict(sl.metadata or {})
         d["project_id"] = sl.project_id
+        d["model_scope"] = str(sl.model_scope or "all")
         d["project_name"] = proj.name
         d["project_fade_mode"] = proj.fade_mode
         d["project_active_turns"] = proj.active_turns
         d["stability_turns"] = round(float(sl.stability_turns), 3)
         d["last_fired_turn"] = int(sl.last_fired_turn)
         d["retention"] = round(float(compute_retention(rec, proj)), 4)
-        d["origin"] = str((sl.metadata or {}).get("origin", ""))
+        d["origin"] = str(meta.get("origin", ""))
+        d["miss_count"] = int(sl.miss_count)
+        d["custom_threshold"] = (None if sl.custom_threshold is None else round(float(sl.custom_threshold), 4))
+        if sl.memory_type == "skill":
+            preset_tau = SKILL_SENSITIVITY_PRESETS[self.skill_router.sensitivity]["tau_high"]
+            d["effective_threshold"] = round(float(sl.custom_threshold if sl.custom_threshold is not None else preset_tau), 4)
+            d["name"] = str(meta.get("name") or sl.lesson_id)
+            d["description"] = str(meta.get("description") or sl.rule or "")
+            d["body"] = str(meta.get("body") or sl.rule or "")
+            d["triggers"] = self._parse_str_list(meta.get("triggers") if "triggers" in meta else sl.applicable)
+            d["near_misses"] = self._parse_str_list(meta.get("near_misses") if "near_misses" in meta else sl.near_miss)
+            d["explicit_aliases"] = self._parse_str_list(
+                meta.get("explicit_aliases") if "explicit_aliases" in meta else meta.get("aliases")
+            )
+        else:
+            d["effective_threshold"] = round(float(sl.custom_threshold if sl.custom_threshold is not None else 0.50), 4)
         d["artifacts"] = [a.to_dict() for a in self.store.get_artifact_refs(lesson_id=sl.lesson_id)]
         return d
+
+    def db_set_skill_sensitivity(self, req: dict[str, Any]) -> dict[str, Any]:
+        preset = str(req.get("preset", "")).strip().lower()
+        if preset not in SKILL_SENSITIVITY_PRESETS:
+            raise ValueError(
+                f"Invalid preset={preset!r}; expected one of {tuple(SKILL_SENSITIVITY_PRESETS)}"
+            )
+        with self._lock:
+            self.skill_router.set_sensitivity(preset)
+            # Keep default-threshold gate entries aligned for skills with no custom override
+            default_tau = float(SKILL_SENSITIVITY_PRESETS[preset]["tau_high"])
+            for sl in self.store.list_lessons(status="active", memory_type="skill"):
+                if sl.custom_threshold is None:
+                    self._sync_skill_router_entry(sl)
+            return {
+                "ok": True,
+                "preset": preset,
+                "thresholds": dict(SKILL_SENSITIVITY_PRESETS[preset]),
+                "default_tau_high": default_tau,
+                "state": self.get_state(),
+            }
+
+    def db_import_skill_md(self, req: dict[str, Any]) -> dict[str, Any]:
+        markdown = str(req.get("markdown", "")).strip()
+        if not markdown:
+            raise ValueError("markdown must be non-empty")
+        raw_pid = str(req.get("project_id", "global") or "global").strip() or "global"
+        entry = parse_skill_md(markdown)
+        if req.get("project_id") is not None and str(req.get("project_id")).strip():
+            entry.project_id = raw_pid
+        rule_text = entry.description.strip() or entry.name.strip() or entry.skill_id
+        up_req: dict[str, Any] = {
+            "lesson_id": entry.skill_id,
+            "rule": rule_text,
+            "memory_type": "skill",
+            "project_id": entry.project_id or "global",
+            "pinned": bool(entry.pinned),
+            "name": entry.name,
+            "description": entry.description,
+            "body": entry.body,
+            "triggers": list(entry.triggers),
+            "near_misses": list(entry.near_misses),
+            "explicit_aliases": list(entry.explicit_aliases),
+            "applicable": list(entry.triggers),
+            "near_miss": list(entry.near_misses),
+            "reason": "skill_md_import",
+            "origin": str(req.get("origin") or "Imported from SKILL.md"),
+        }
+        if entry.tau_high is not None:
+            up_req["custom_threshold"] = float(entry.tau_high)
+        res = self.db_upsert(up_req)
+        return {"ok": True, **res}
+
+    def db_export_skill_md(self, skill_id: str) -> str:
+        sid = str(skill_id or "").strip()
+        if not sid:
+            raise ValueError("id must be non-empty")
+        with self._lock:
+            sl = self.store.get(sid)
+            if sl is None or sl.memory_type != "skill":
+                raise KeyError(f"Unknown skill_id={sid!r}")
+            entry = self._skill_entry_from_stored(sl)
+            return dump_skill_md(entry)
 
     def db_list_projects(self) -> dict[str, Any]:
         with self._lock:
@@ -1326,6 +1498,7 @@ class ConsoleState:
             "forgotten": 0,
             "behavior": 0,
             "exact_fact": 0,
+            "skill": 0,
         }
         for r in all_rows:
             if r.status in counts:
@@ -1345,18 +1518,21 @@ class ConsoleState:
         pinned: bool | None = None,
         project_id: str | None = None,
         include_global: bool = False,
+        model_fingerprint: str | None = None,
     ) -> dict[str, Any]:
         with self._lock:
             st_filter = status if status and status != "all" else None
             if st_filter is not None and st_filter not in LESSON_STATUSES:
                 raise ValueError(f"Invalid status={st_filter!r}; expected one of {LESSON_STATUSES}")
             pid_filter = project_id.strip() if project_id and project_id.strip() and project_id.strip() != "all" else None
+            mfp_filter = model_fingerprint.strip() if model_fingerprint and model_fingerprint.strip() else None
             if q.strip():
                 rows = self.store.search(
                     q.strip(),
                     status=st_filter,
                     project_id=pid_filter,
                     include_global=include_global,
+                    model_fingerprint=mfp_filter,
                     limit=200,
                 )
             else:
@@ -1364,6 +1540,7 @@ class ConsoleState:
                     status=st_filter,
                     project_id=pid_filter,
                     include_global=include_global,
+                    model_fingerprint=mfp_filter,
                 )
             if memory_type and memory_type != "all":
                 rows = [r for r in rows if r.memory_type == memory_type]
@@ -1373,6 +1550,7 @@ class ConsoleState:
                 "lessons": [self._serialize_stored_lesson(r) for r in rows],
                 "counts": self._db_counts(project_id=pid_filter, include_global=include_global),
                 "projects": self.db_list_projects()["projects"],
+                "active_model_id": self.active_model_id,
                 "db_path": self.db_path,
                 "fts5": self.store.has_fts5,
             }
@@ -1384,14 +1562,17 @@ class ConsoleState:
             return {"events": self.store.list_events(lesson_id=lid, limit=lim)}
 
     def db_upsert(self, req: dict[str, Any]) -> dict[str, Any]:
+        mem_type = str(req.get("memory_type", "behavior")).strip() or "behavior"
+        if mem_type not in ("behavior", "exact_fact", "skill"):
+            raise ValueError(f"Invalid memory_type={mem_type!r}; expected behavior|exact_fact|skill")
         rule = str(req.get("rule", "")).strip()
+        if not rule and mem_type == "skill":
+            rule = str(req.get("description") or req.get("name") or "").strip()
         if not rule:
             raise ValueError("rule must be non-empty")
         raw_id = str(req.get("lesson_id", "")).strip()
-        lid = raw_id or f"MEM-{hashlib.sha1(rule.lower().encode('utf-8')).hexdigest()[:6].upper()}"
-        mem_type = str(req.get("memory_type", "behavior")).strip() or "behavior"
-        if mem_type not in ("behavior", "exact_fact"):
-            raise ValueError(f"Invalid memory_type={mem_type!r}; expected behavior|exact_fact")
+        prefix = "SKILL" if mem_type == "skill" else "MEM"
+        lid = raw_id or f"{prefix}-{hashlib.sha1(rule.lower().encode('utf-8')).hexdigest()[:6].upper()}"
         pinned = bool(req.get("pinned", False))
         applicable = req.get("applicable", [])
         near_miss = req.get("near_miss", [])
@@ -1403,6 +1584,7 @@ class ConsoleState:
         near_miss_list = [str(x).strip() for x in (near_miss or []) if str(x).strip()]
         reason = str(req.get("reason", "")).strip() or "ui_upsert"
         raw_pid = req.get("project_id")
+        raw_mscope = req.get("model_scope")
         has_origin = "origin" in req
         origin_val = str(req.get("origin", "")).strip()
 
@@ -1414,10 +1596,45 @@ class ConsoleState:
                 if raw_pid is not None
                 else (existing.project_id if existing is not None else "global")
             )
+            target_mscope = (
+                str(raw_mscope).strip() or "all"
+                if raw_mscope is not None
+                else (existing.model_scope if existing is not None else "all")
+            )
             proj_cfg = self.lifecycle.get_project(target_pid)
             meta = dict(existing.metadata) if existing is not None and existing.metadata else {"source": "db_ui"}
             if has_origin:
                 meta["origin"] = origin_val
+            if mem_type == "skill":
+                if "name" in req:
+                    meta["name"] = str(req.get("name") or lid).strip()
+                else:
+                    meta.setdefault("name", lid)
+                if "description" in req:
+                    meta["description"] = str(req.get("description") or "").strip()
+                else:
+                    meta["description"] = rule
+                if "body" in req:
+                    meta["body"] = str(req.get("body") or "")
+                else:
+                    meta.setdefault("body", rule)
+                if "triggers" in req:
+                    tr_list = self._parse_str_list(req.get("triggers"))
+                    meta["triggers"] = tr_list
+                    if not applicable_list:
+                        applicable_list = tr_list
+                if "near_misses" in req:
+                    nm_list = self._parse_str_list(req.get("near_misses"))
+                    meta["near_misses"] = nm_list
+                    if not near_miss_list:
+                        near_miss_list = nm_list
+                if "explicit_aliases" in req:
+                    meta["explicit_aliases"] = self._parse_str_list(req.get("explicit_aliases"))
+            custom_tau = (
+                float(req["custom_threshold"])
+                if "custom_threshold" in req and req["custom_threshold"] not in (None, "")
+                else (existing.custom_threshold if existing is not None else None)
+            )
             stored = StoredLesson(
                 lesson_id=lid,
                 rule=rule,
@@ -1428,9 +1645,12 @@ class ConsoleState:
                 last_fired_at=(existing.last_fired_at if existing is not None else None),
                 fire_count=(existing.fire_count if existing is not None else 0),
                 pushback_count=(existing.pushback_count if existing is not None else 0),
+                miss_count=(existing.miss_count if existing is not None else 0),
+                custom_threshold=custom_tau,
                 superseded_by=(existing.superseded_by if existing is not None else None),
                 reason=reason,
                 project_id=(existing.project_id if existing is not None else proj_cfg.project_id),
+                model_scope=(existing.model_scope if existing is not None else target_mscope),
                 stability_turns=(
                     existing.stability_turns if existing is not None else proj_cfg.initial_stability_turns
                 ),
@@ -1448,8 +1668,13 @@ class ConsoleState:
                     memory_type=mem_type,
                     pinned=pinned,
                     project_id=proj_cfg.project_id,
+                    model_scope=target_mscope,
                     reason=reason,
                 )
+                if custom_tau is not None:
+                    self.store.update_lifecycle(lid, custom_threshold=custom_tau)
+                    if lid in self.lifecycle.records:
+                        self.lifecycle.records[lid].custom_threshold = custom_tau
                 ev = "created"
             else:
                 if lid in self.lifecycle.records:
@@ -1457,14 +1682,29 @@ class ConsoleState:
                     rec.memory_type = mem_type
                     rec.pinned = pinned
                     rec.reason = reason
-                self.store.update_lifecycle(lid, memory_type=mem_type, pinned=pinned, reason=reason)
+                    rec.custom_threshold = custom_tau
+                self.store.update_lifecycle(
+                    lid,
+                    memory_type=mem_type,
+                    pinned=pinned,
+                    reason=reason,
+                    custom_threshold=custom_tau,
+                )
                 if existing.project_id != proj_cfg.project_id:
                     self.lifecycle.set_project(lid, proj_cfg.project_id)
+                if existing.model_scope != target_mscope:
+                    self.lifecycle.set_model_scope(lid, target_mscope)
                 ev = "updated"
             self.store.append_event(
                 lid,
                 ev,
-                detail={"memory_type": mem_type, "pinned": pinned, "project_id": proj_cfg.project_id, "reason": reason},
+                detail={
+                    "memory_type": mem_type,
+                    "pinned": pinned,
+                    "project_id": proj_cfg.project_id,
+                    "model_scope": target_mscope,
+                    "reason": reason,
+                },
             )
 
             refreshed = self.store.get(lid) or stored
@@ -1473,6 +1713,7 @@ class ConsoleState:
             elif lid in self.lessons:
                 self.lessons[lid].enabled = False
                 self.lessons[lid].rule = rule
+            self._sync_skill_router_entry(refreshed)
             self._persist_jsonl()
             return {
                 "lesson": self._serialize_stored_lesson(refreshed),
@@ -1500,21 +1741,74 @@ class ConsoleState:
             elif action == "archive":
                 self.lifecycle.archive(lid, reason=reason or "ui_archive")
                 self.lessons.pop(lid, None)
+                self.skill_router.remove_skill(lid)
             elif action == "forget":
                 self.lifecycle.forget(lid, reason=reason or "ui_forget")
                 self.lessons.pop(lid, None)
+                self.skill_router.remove_skill(lid)
             elif action == "restore":
                 self.lifecycle.restore(lid, reason=reason or "ui_restore")
                 refreshed_r = self.store.get(lid)
                 if refreshed_r is not None:
                     self.lessons[lid] = self._console_lesson_from_stored(refreshed_r)
+                    if refreshed_r.memory_type == "skill":
+                        self._sync_skill_router_entry(refreshed_r)
             elif action == "pushback":
-                pb = self.lifecycle.record_pushback(lid, reason=reason or "ui_pushback")
+                pb = self.lifecycle.record_pushback(
+                    lid,
+                    skill_router=self.skill_router,
+                    reason=reason or "ui_pushback",
+                )
                 extra["pushback"] = pb
                 if pb.get("status") != "active":
                     self.lessons.pop(lid, None)
+                    self.skill_router.remove_skill(lid)
+            elif action == "fire_less":
+                pb = self.lifecycle.record_pushback(
+                    lid,
+                    skill_router=self.skill_router,
+                    tau_step=0.05,
+                    max_tau=0.85,
+                    quarantine_after=999999,
+                    reason=reason or "user_fire_less",
+                )
+                if pb.get("new_threshold") is None:
+                    rec = self.lifecycle.records.get(lid)
+                    default_tau = 0.42 if existing.memory_type == "skill" else 0.50
+                    cur_tau = float(rec.custom_threshold if (rec and rec.custom_threshold is not None) else default_tau)
+                    new_tau = round(min(0.85, cur_tau + 0.05), 4)
+                    if rec is not None:
+                        rec.custom_threshold = new_tau
+                    self.store.update_lifecycle(lid, custom_threshold=new_tau)
+                    pb["old_threshold"] = cur_tau
+                    pb["new_threshold"] = new_tau
+                extra["tuning"] = pb
+            elif action == "fire_more":
+                mr = self.lifecycle.record_miss(
+                    lid,
+                    skill_router=self.skill_router,
+                    tau_step=0.05,
+                    min_tau=0.15,
+                    reason=reason or "user_fire_more",
+                )
+                if mr.get("new_threshold") is None:
+                    rec = self.lifecycle.records.get(lid)
+                    default_tau = 0.42 if existing.memory_type == "skill" else 0.50
+                    cur_tau = float(rec.custom_threshold if (rec and rec.custom_threshold is not None) else default_tau)
+                    new_tau = round(max(0.15, cur_tau - 0.05), 4)
+                    if rec is not None:
+                        rec.custom_threshold = new_tau
+                    self.store.update_lifecycle(lid, custom_threshold=new_tau)
+                    mr["old_threshold"] = cur_tau
+                    mr["new_threshold"] = new_tau
+                extra["tuning"] = mr
+            elif action == "reset_tuning":
+                rr = self.lifecycle.reset_tuning(lid, skill_router=self.skill_router)
+                extra["tuning"] = rr
             else:
-                raise ValueError(f"Unsupported action={action!r}; expected pin|unpin|archive|forget|restore|pushback")
+                raise ValueError(
+                    f"Unsupported action={action!r}; expected pin|unpin|archive|forget|restore|pushback|fire_less|fire_more|reset_tuning"
+                )
             self._persist_jsonl()
             updated = self.store.get(lid)
             assert updated is not None
@@ -1547,6 +1841,7 @@ class ConsoleState:
             if not dry_run:
                 for lid in report.archived_ids:
                     self.lessons.pop(lid, None)
+                    self.skill_router.remove_skill(lid)
                 self._persist_jsonl()
             rep = report.to_dict()
             rep["mode"] = mode
@@ -1589,9 +1884,12 @@ class ConsoleState:
                 "brand_name": self.brand_name,
                 "default_tab": self.default_tab,
                 "db_path": self.db_path,
+                "skill_sensitivity": self.skill_router.sensitivity,
+                "skill_sensitivity_presets": {k: dict(v) for k, v in SKILL_SENSITIVITY_PRESETS.items()},
                 "backend_mode": "mock" if self.mock else "live",
                 "vllm_url": self.vllm_url,
                 "model": self.model,
+                "active_model_id": self.active_model_id,
                 "layer_id": self.layer_id,
                 "artifact_dir": (str(self.artifact_dir) if self.artifact_dir else None),
                 "active_lesson_count": sum(1 for l in self.lessons.values() if l.enabled),
@@ -1668,6 +1966,7 @@ def _make_handler(state: ConsoleState) -> type[BaseHTTPRequestHandler]:
                     st = (qs.get("status") or [""])[0] or None
                     mt = (qs.get("memory_type") or [""])[0] or None
                     pid = (qs.get("project_id") or [""])[0] or None
+                    mfp = (qs.get("model_fingerprint") or [""])[0].strip() or None
                     inc_raw = (qs.get("include_global") or [""])[0].strip().lower()
                     inc_global = inc_raw in ("1", "true", "yes")
                     pin_raw = (qs.get("pinned") or [""])[0].strip().lower()
@@ -1685,6 +1984,7 @@ def _make_handler(state: ConsoleState) -> type[BaseHTTPRequestHandler]:
                             pinned=pin_val,
                             project_id=pid,
                             include_global=inc_global,
+                            model_fingerprint=mfp,
                         ),
                     )
                 except ValueError as exc:
@@ -1696,6 +1996,22 @@ def _make_handler(state: ConsoleState) -> type[BaseHTTPRequestHandler]:
                     lim_raw = (qs.get("limit") or ["60"])[0]
                     lim = int(lim_raw) if lim_raw.strip() else 60
                     self._send_json(200, state.db_list_events(lesson_id=lid, limit=lim))
+                except ValueError as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+            if path == "/api/db/export_skill_md":
+                sid = (qs.get("id") or [""])[0]
+                try:
+                    md = state.db_export_skill_md(sid).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/markdown; charset=utf-8")
+                    self.send_header("Content-Disposition", f'attachment; filename="{sid}.SKILL.md"')
+                    self.send_header("Content-Length", str(len(md)))
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                    self.wfile.write(md)
+                except KeyError as exc:
+                    self._send_json(404, {"error": str(exc)})
                 except ValueError as exc:
                     self._send_json(400, {"error": str(exc)})
                 return
@@ -1723,6 +2039,10 @@ def _make_handler(state: ConsoleState) -> type[BaseHTTPRequestHandler]:
                     self._send_json(200, state.mint_manual(req))
                 elif path == "/api/db/projects":
                     self._send_json(200, state.db_upsert_project(req))
+                elif path == "/api/db/skill_sensitivity":
+                    self._send_json(200, state.db_set_skill_sensitivity(req))
+                elif path == "/api/db/import_skill_md":
+                    self._send_json(200, state.db_import_skill_md(req))
                 elif path == "/api/db/upsert":
                     self._send_json(200, state.db_upsert(req))
                 elif path == "/api/db/action":
@@ -1752,7 +2072,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=8765)
     p.add_argument("--mock", action="store_true", help="Run offline deterministic mock backend")
-    p.add_argument("--vllm-url", default="http://127.0.0.1:8123")
+    p.add_argument("--vllm-url", default="http://127.0.0.1:8000")
     p.add_argument("--model", default="qwen4-35b")
     p.add_argument("--layer-id", type=int, default=DEFAULT_LAYER_ID)
     p.add_argument("--artifact-dir", default=None)

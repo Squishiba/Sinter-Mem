@@ -26,6 +26,7 @@ from .relevance_gate import LayerHiddenRelevanceGate, LessonGateEntry
 from .scalable_index import ActiveSlotSinterRuntime
 from .serving_hook import MemoryBallBundle
 from .sinter_bin import export_sinter_bin as _export_sinter_bin
+from .skills import SkillEntry, SkillRouter
 
 
 @runtime_checkable
@@ -54,6 +55,10 @@ class SinterTurnResult:
     mode_used: str = "brute_force"
     clusters_scanned: int = 0
     lessons_scored: int = 0
+    active_skill_ids: list[str] = field(default_factory=list)
+    maybe_skill_ids: list[str] = field(default_factory=list)
+    skill_context_text: str = ""
+    skill_probs: dict[str, float] = field(default_factory=dict)
     extra: dict[str, Any] = field(default_factory=dict)
 
 
@@ -74,6 +79,8 @@ class SinterEngine:
         admission_head: LessonAdmissionHead | None = None,
         auto_mint_controller: AutoMintController | None = None,
         lifecycle: MemoryLifecycleManager | None = None,
+        skill_router: SkillRouter | None = None,
+        model_fingerprint: str | None = None,
         ivf_min_lessons: int = 128,
         nprobe: int = 8,
         force_ivf: bool = False,
@@ -90,6 +97,8 @@ class SinterEngine:
         self.admission_head = admission_head
         self.auto_mint_controller = auto_mint_controller
         self.lifecycle = lifecycle
+        self.skill_router = skill_router
+        self.model_fingerprint = model_fingerprint
         self.admission_threshold = float(admission_threshold)
         self.runtime = ActiveSlotSinterRuntime(
             adapter,
@@ -178,16 +187,25 @@ class SinterEngine:
                     engine.add_behavior_lesson(ball.lessons[lid], gate.entries[lid])
         return engine
 
+    def set_model_fingerprint(self, model_fingerprint: str | None) -> None:
+        self.model_fingerprint = model_fingerprint
+
     def add_behavior_lesson(
         self,
         spec: LessonSpec,
         gate_entry: LessonGateEntry,
         *,
         project_id: str | None = None,
+        model_scope: str | None = None,
     ) -> None:
         self.runtime.add_lesson(spec, gate_entry)
         if self.lifecycle is not None:
-            self.lifecycle.register(spec.lesson_id, memory_type="behavior", project_id=project_id)
+            self.lifecycle.register(
+                spec.lesson_id,
+                memory_type="behavior",
+                project_id=project_id,
+                model_scope=model_scope,
+            )
 
     def add_exact_fact(
         self,
@@ -195,6 +213,7 @@ class SinterEngine:
         gate_entry: LessonGateEntry,
         *,
         project_id: str | None = None,
+        model_scope: str | None = None,
     ) -> None:
         if self.exact_fact_store is None:
             self.exact_fact_store = ExactFactStore(
@@ -206,7 +225,12 @@ class SinterEngine:
             )
         self.exact_fact_store.add_fact(entry, gate_entry)
         if self.lifecycle is not None:
-            self.lifecycle.register(entry.fact_id, memory_type="exact_fact", project_id=project_id)
+            self.lifecycle.register(
+                entry.fact_id,
+                memory_type="exact_fact",
+                project_id=project_id,
+                model_scope=model_scope,
+            )
 
     def _is_in_project_scope(self, lesson_id: str, project_id: str | None) -> bool:
         if project_id is None or self.lifecycle is None:
@@ -216,10 +240,49 @@ class SinterEngine:
             return True
         return rec.project_id in ("global", project_id)
 
+    def _is_in_model_scope(self, lesson_id: str, model_fingerprint: str | None) -> bool:
+        if model_fingerprint is None or self.lifecycle is None:
+            return True
+        rec = self.lifecycle.records.get(lesson_id)
+        if rec is None:
+            return True
+        return rec.model_scope in ("all", model_fingerprint)
+
+    def add_skill(
+        self,
+        entry: SkillEntry,
+        *,
+        gate_entry: LessonGateEntry | None = None,
+        project_id: str | None = None,
+        model_scope: str | None = None,
+    ) -> None:
+        if self.skill_router is None:
+            if gate_entry is None:
+                raise ValueError("Provide skill_router on SinterEngine or supply gate_entry to infer feature_dim")
+            self.skill_router = SkillRouter(
+                feature_dim=int(gate_entry.weight.shape[0]),
+                pool_mode=self.runtime.pool_mode,
+                window_size=self.runtime.window_size,
+                window_stride=self.runtime.window_stride,
+                device=self.device,
+            )
+        if project_id is not None:
+            entry.project_id = str(project_id)
+        self.skill_router.add_skill(entry, gate_entry=gate_entry)
+        if self.lifecycle is not None:
+            self.lifecycle.register(
+                entry.skill_id,
+                memory_type="skill",
+                pinned=entry.pinned,
+                project_id=entry.project_id,
+                model_scope=model_scope,
+            )
+
     def remove_lesson(self, lesson_id: str) -> bool:
         removed_b = self.runtime.remove_lesson(lesson_id)
         removed_f = self.exact_fact_store.remove_fact(lesson_id) if self.exact_fact_store else False
-        return bool(removed_b or removed_f)
+        removed_s = self.skill_router.remove_skill(lesson_id) if self.skill_router else False
+        return bool(removed_b or removed_f or removed_s)
 
     def prepare_turn(
         self,
@@ -229,6 +292,9 @@ class SinterEngine:
         turn_start_idx: int = 0,
         force_lesson_ids: Sequence[str] | None = None,
         project_id: str | None = None,
+        model_fingerprint: str | None = None,
+        user_text: str = "",
+        session_id: str = "default",
         router_weight: torch.Tensor | None = None,
         mode: str = "exact_prune",
         nprobe: int | None = None,
@@ -236,6 +302,7 @@ class SinterEngine:
         is_hc: bool = False,
     ) -> SinterTurnResult:
         """Select active behaviors + exact facts and JIT-sinter into fixed ``slot_idx``."""
+        eff_model_fp = model_fingerprint if model_fingerprint is not None else self.model_fingerprint
         if project_id is not None and self.lifecycle is not None:
             self.lifecycle.record_turn(project_id)
 
@@ -245,8 +312,9 @@ class SinterEngine:
                 hidden_states, threshold=self.admission_threshold, is_hc=is_hc
             )
 
-        if project_id is not None and self.lifecycle is not None and force_lesson_ids is None and hidden_states is not None:
-            # Query candidates first so out-of-scope project lessons never consume KV rows or AGC.
+        need_scope_filter = (project_id is not None or eff_model_fp is not None) and self.lifecycle is not None
+        if need_scope_filter and force_lesson_ids is None and hidden_states is not None:
+            # Query candidates first so out-of-scope lessons never consume KV rows or AGC.
             qres = self.runtime.index.query_turn(
                 hidden_states,
                 turn_start_idx=turn_start_idx,
@@ -260,7 +328,9 @@ class SinterEngine:
             )
             in_scope_ids = [
                 lid for lid in qres.active_lesson_ids
-                if lid in self.runtime.library and self._is_in_project_scope(lid, project_id)
+                if lid in self.runtime.library
+                and self._is_in_project_scope(lid, project_id)
+                and self._is_in_model_scope(lid, eff_model_fp)
             ][: self.runtime.max_active]
             sel = self.runtime.prepare_request(
                 hidden_states,
@@ -274,8 +344,11 @@ class SinterEngine:
             )
         else:
             eff_force = (
-                [lid for lid in force_lesson_ids if self._is_in_project_scope(lid, project_id)]
-                if (force_lesson_ids is not None and project_id is not None and self.lifecycle is not None)
+                [
+                    lid for lid in force_lesson_ids
+                    if self._is_in_project_scope(lid, project_id) and self._is_in_model_scope(lid, eff_model_fp)
+                ]
+                if (force_lesson_ids is not None and need_scope_filter)
                 else force_lesson_ids
             )
             sel = self.runtime.prepare_request(
@@ -294,17 +367,56 @@ class SinterEngine:
         if self.exact_fact_store is not None and hidden_states is not None:
             raw_hits = self.exact_fact_store.select_facts(
                 hidden_states,
-                max_facts=(max_facts if project_id is None else max(max_facts, len(self.exact_fact_store.entries))),
+                max_facts=(max_facts if not need_scope_filter else max(max_facts, len(self.exact_fact_store.entries))),
                 is_hc=is_hc,
             )
             hits = [
-                (e, p) for e, p in raw_hits if self._is_in_project_scope(e.fact_id, project_id)
+                (e, p) for e, p in raw_hits
+                if self._is_in_project_scope(e.fact_id, project_id)
+                and self._is_in_model_scope(e.fact_id, eff_model_fp)
             ][: max(0, int(max_facts))]
             active_fact_ids = [e.fact_id for e, _ in hits]
             micro_recall_text = ExactFactStore.format_micro_recall(hits)
 
-        if self.lifecycle is not None and (sel.active_lesson_ids or active_fact_ids):
-            self.lifecycle.record_fire(list(sel.active_lesson_ids) + list(active_fact_ids), project_id=project_id)
+        active_skill_ids: list[str] = []
+        maybe_skill_ids: list[str] = []
+        skill_context_text = ""
+        skill_probs: dict[str, float] = {}
+        if self.skill_router is not None and (hidden_states is not None or user_text):
+            allowed_skills: list[str] | None = None
+            if self.lifecycle is not None:
+                allowed_skills = [
+                    sid for sid in self.skill_router.skills
+                    if (
+                        (sid not in self.lifecycle.records or self.lifecycle.records[sid].status == "active")
+                        and self._is_in_model_scope(sid, eff_model_fp)
+                    )
+                ]
+            eff_proj = project_id or "global"
+            if hidden_states is not None:
+                sres = self.skill_router.route_hidden(
+                    hidden_states,
+                    user_text=user_text,
+                    project_id=eff_proj,
+                    session_id=session_id,
+                    allowed_skill_ids=allowed_skills,
+                    is_hc=is_hc,
+                )
+            else:
+                sres = self.skill_router.route_text(
+                    user_text,
+                    project_id=eff_proj,
+                    session_id=session_id,
+                    allowed_skill_ids=allowed_skills,
+                )
+            active_skill_ids = list(sres.full_skill_ids)
+            maybe_skill_ids = list(sres.maybe_skill_ids)
+            skill_context_text = sres.injected_text
+            skill_probs = dict(sres.probs)
+
+        fired_all = list(sel.active_lesson_ids) + list(active_fact_ids) + list(active_skill_ids)
+        if self.lifecycle is not None and fired_all:
+            self.lifecycle.record_fire(fired_all, project_id=project_id)
 
         return SinterTurnResult(
             active_behavior_ids=list(sel.active_lesson_ids),
@@ -318,6 +430,10 @@ class SinterEngine:
             mode_used=sel.mode_used,
             clusters_scanned=sel.clusters_scanned,
             lessons_scored=sel.lessons_scored,
+            active_skill_ids=active_skill_ids,
+            maybe_skill_ids=maybe_skill_ids,
+            skill_context_text=skill_context_text,
+            skill_probs=skill_probs,
         )
 
     def get_active_kv(self, slot_idx: int = 0) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:

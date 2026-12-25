@@ -28,7 +28,7 @@ from .relevance_gate import (
 if TYPE_CHECKING:
     from .serving_hook import UniversalMemoryServingRuntime
 
-MEMORY_TYPES: tuple[str, str] = ("behavior", "exact_fact")
+MEMORY_TYPES: tuple[str, str, str] = ("behavior", "exact_fact", "skill")
 
 _BEHAVIOR_LEAD_RE = re.compile(
     r"^\s*(?:always|never|when\s+\w+ing|start|begin|prefix|quote|report|prefer|"

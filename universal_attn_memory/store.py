@@ -62,6 +62,9 @@ class StoredLesson:
     project_id: str = "global"
     stability_turns: float = 30.0
     last_fired_turn: int = 0
+    miss_count: int = 0
+    custom_threshold: float | None = None
+    model_scope: str = "all"
 
     def __post_init__(self) -> None:
         if not self.lesson_id:
@@ -70,10 +73,14 @@ class StoredLesson:
             raise ValueError(f"Invalid status {self.status!r}; expected one of {LESSON_STATUSES}")
         if not self.project_id:
             self.project_id = "global"
+        if not self.model_scope:
+            self.model_scope = "all"
         self.created_at = float(self.created_at)
         self.last_fired_at = None if self.last_fired_at is None else float(self.last_fired_at)
         self.fire_count = int(self.fire_count)
         self.pushback_count = int(self.pushback_count)
+        self.miss_count = int(self.miss_count)
+        self.custom_threshold = None if self.custom_threshold is None else float(self.custom_threshold)
         self.pinned = bool(self.pinned)
         self.stability_turns = max(1e-6, float(self.stability_turns))
         self.last_fired_turn = max(0, int(self.last_fired_turn))
@@ -90,9 +97,12 @@ class StoredLesson:
             "last_fired_at": self.last_fired_at,
             "fire_count": self.fire_count,
             "pushback_count": self.pushback_count,
+            "miss_count": self.miss_count,
+            "custom_threshold": self.custom_threshold,
             "superseded_by": self.superseded_by,
             "reason": self.reason,
             "project_id": self.project_id,
+            "model_scope": self.model_scope,
             "stability_turns": self.stability_turns,
             "last_fired_turn": self.last_fired_turn,
             "applicable_prompts": list(self.applicable),
@@ -118,8 +128,9 @@ class StoredLesson:
         known = {
             "lesson_id", "id", "lesson_text", "rule", "text",
             "memory_type", "status", "pinned", "created_at", "last_fired_at",
-            "fire_count", "pushback_count", "superseded_by", "reason",
-            "project_id", "stability_turns", "last_fired_turn",
+            "fire_count", "pushback_count", "miss_count", "custom_threshold",
+            "superseded_by", "reason",
+            "project_id", "model_scope", "stability_turns", "last_fired_turn",
             "applicable", "applicable_prompts", "pos_prompts",
             "near_miss", "near_miss_prompts", "hard_neg_prompts",
             "metadata", "history",
@@ -128,6 +139,7 @@ class StoredLesson:
             if k not in known:
                 meta[k] = v
         lf = obj.get("last_fired_at")
+        raw_ct = obj.get("custom_threshold")
         ts = _now_ts(default_ts)
         return cls(
             lesson_id=str(lid),
@@ -147,11 +159,15 @@ class StoredLesson:
             project_id=str(obj.get("project_id") or meta.get("project_id") or "global"),
             stability_turns=float(obj.get("stability_turns", 30.0)),
             last_fired_turn=int(obj.get("last_fired_turn", 0)),
+            miss_count=int(obj.get("miss_count", 0)),
+            custom_threshold=(None if raw_ct is None else float(raw_ct)),
+            model_scope=str(obj.get("model_scope") or meta.get("model_scope") or "all"),
         )
 
     def to_source_record(self) -> LessonSourceRecord:
         meta = dict(self.metadata)
         meta["memory_type"] = self.memory_type
+        meta["model_scope"] = self.model_scope
         return LessonSourceRecord(
             lesson_id=self.lesson_id,
             lesson_text=(self.rule or self.lesson_id),
@@ -187,6 +203,7 @@ class StoredLesson:
             applicable=list(rec.applicable_prompts),
             near_miss=list(rec.near_miss_prompts),
             metadata=meta,
+            model_scope=str(meta.get("model_scope", "all")),
         )
 
     def to_lifecycle_record(self) -> LessonLifecycleRecord:
@@ -204,6 +221,9 @@ class StoredLesson:
             project_id=self.project_id,
             stability_turns=self.stability_turns,
             last_fired_turn=self.last_fired_turn,
+            miss_count=self.miss_count,
+            custom_threshold=self.custom_threshold,
+            model_scope=self.model_scope,
         )
 
 
@@ -249,6 +269,7 @@ class LessonStore(Protocol):
         pinned: bool | None = None,
         project_id: str | None = None,
         include_global: bool = False,
+        model_fingerprint: str | None = None,
     ) -> list[StoredLesson]: ...
 
     def update_lifecycle(self, lesson_id: str, **fields: Any) -> StoredLesson: ...
@@ -273,6 +294,7 @@ class LessonStore(Protocol):
         status: str | None = None,
         project_id: str | None = None,
         include_global: bool = False,
+        model_fingerprint: str | None = None,
         limit: int = 20,
     ) -> list[StoredLesson]: ...
 
@@ -298,6 +320,9 @@ _ALLOWED_LIFECYCLE_FIELDS: frozenset[str] = frozenset({
     "project_id",
     "stability_turns",
     "last_fired_turn",
+    "miss_count",
+    "custom_threshold",
+    "model_scope",
 })
 
 
@@ -352,6 +377,9 @@ class SQLiteLessonStore:
                     project_id     TEXT NOT NULL DEFAULT 'global',
                     stability_turns REAL NOT NULL DEFAULT 30.0,
                     last_fired_turn INTEGER NOT NULL DEFAULT 0,
+                    miss_count     INTEGER NOT NULL DEFAULT 0,
+                    custom_threshold REAL,
+                    model_scope    TEXT NOT NULL DEFAULT 'all',
                     applicable_json TEXT NOT NULL DEFAULT '[]',
                     near_miss_json  TEXT NOT NULL DEFAULT '[]',
                     metadata_json   TEXT NOT NULL DEFAULT '{}'
@@ -394,7 +422,14 @@ class SQLiteLessonStore:
                 self._conn.execute("ALTER TABLE lessons ADD COLUMN stability_turns REAL NOT NULL DEFAULT 30.0;")
             if "last_fired_turn" not in existing_cols:
                 self._conn.execute("ALTER TABLE lessons ADD COLUMN last_fired_turn INTEGER NOT NULL DEFAULT 0;")
+            if "miss_count" not in existing_cols:
+                self._conn.execute("ALTER TABLE lessons ADD COLUMN miss_count INTEGER NOT NULL DEFAULT 0;")
+            if "custom_threshold" not in existing_cols:
+                self._conn.execute("ALTER TABLE lessons ADD COLUMN custom_threshold REAL;")
+            if "model_scope" not in existing_cols:
+                self._conn.execute("ALTER TABLE lessons ADD COLUMN model_scope TEXT NOT NULL DEFAULT 'all';")
             self._conn.execute("CREATE INDEX IF NOT EXISTS idx_lessons_project ON lessons(project_id);")
+            self._conn.execute("CREATE INDEX IF NOT EXISTS idx_lessons_model_scope ON lessons(model_scope);")
             # Ensure default "global" project always exists.
             self._conn.execute(
                 """
@@ -467,6 +502,9 @@ class SQLiteLessonStore:
             project_id=str(row["project_id"] or "global"),
             stability_turns=float(row["stability_turns"]),
             last_fired_turn=int(row["last_fired_turn"]),
+            miss_count=int(row["miss_count"]),
+            custom_threshold=(None if row["custom_threshold"] is None else float(row["custom_threshold"])),
+            model_scope=str(row["model_scope"] or "all"),
         )
 
     @staticmethod
@@ -570,8 +608,9 @@ class SQLiteLessonStore:
                     lesson_id, rule, memory_type, status, pinned,
                     created_at, last_fired_at, fire_count, pushback_count,
                     superseded_by, reason, project_id, stability_turns, last_fired_turn,
+                    miss_count, custom_threshold, model_scope,
                     applicable_json, near_miss_json, metadata_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(lesson_id) DO UPDATE SET
                     rule = excluded.rule,
                     memory_type = excluded.memory_type,
@@ -586,6 +625,9 @@ class SQLiteLessonStore:
                     project_id = excluded.project_id,
                     stability_turns = excluded.stability_turns,
                     last_fired_turn = excluded.last_fired_turn,
+                    miss_count = excluded.miss_count,
+                    custom_threshold = excluded.custom_threshold,
+                    model_scope = excluded.model_scope,
                     applicable_json = excluded.applicable_json,
                     near_miss_json = excluded.near_miss_json,
                     metadata_json = excluded.metadata_json
@@ -605,6 +647,9 @@ class SQLiteLessonStore:
                     lesson.project_id,
                     float(lesson.stability_turns),
                     int(lesson.last_fired_turn),
+                    int(lesson.miss_count),
+                    lesson.custom_threshold,
+                    lesson.model_scope,
                     json.dumps(lesson.applicable, ensure_ascii=False),
                     json.dumps(lesson.near_miss, ensure_ascii=False),
                     json.dumps(lesson.metadata, ensure_ascii=False),
@@ -628,6 +673,7 @@ class SQLiteLessonStore:
         pinned: bool | None = None,
         project_id: str | None = None,
         include_global: bool = False,
+        model_fingerprint: str | None = None,
     ) -> list[StoredLesson]:
         clauses: list[str] = []
         params: list[Any] = []
@@ -647,6 +693,9 @@ class SQLiteLessonStore:
             else:
                 clauses.append("project_id = ?")
                 params.append(str(project_id))
+        if model_fingerprint is not None:
+            clauses.append("model_scope IN ('all', ?)")
+            params.append(str(model_fingerprint))
         where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
         with self._lock:
             rows = self._conn.execute(
@@ -771,6 +820,7 @@ class SQLiteLessonStore:
         status: str | None = None,
         project_id: str | None = None,
         include_global: bool = False,
+        model_fingerprint: str | None = None,
         limit: int = 20,
     ) -> list[StoredLesson]:
         q = query.strip()
@@ -789,6 +839,9 @@ class SQLiteLessonStore:
             else:
                 extra_clauses.append("project_id = ?")
                 extra_params.append(str(project_id))
+        if model_fingerprint is not None:
+            extra_clauses.append("model_scope IN ('all', ?)")
+            extra_params.append(str(model_fingerprint))
         with self._lock:
             if self._has_fts5:
                 toks = _FTS_TOKEN_RE.findall(q)
@@ -1004,6 +1057,7 @@ class JsonlLessonStore:
         pinned: bool | None = None,
         project_id: str | None = None,
         include_global: bool = False,
+        model_fingerprint: str | None = None,
     ) -> list[StoredLesson]:
         with self._lock:
             out: list[StoredLesson] = []
@@ -1020,6 +1074,8 @@ class JsonlLessonStore:
                             continue
                     elif ls.project_id != project_id:
                         continue
+                if model_fingerprint is not None and ls.model_scope not in ("all", model_fingerprint):
+                    continue
                 out.append(ls)
             out.sort(key=lambda x: (x.created_at, x.lesson_id))
             return out
@@ -1092,6 +1148,7 @@ class JsonlLessonStore:
         status: str | None = None,
         project_id: str | None = None,
         include_global: bool = False,
+        model_fingerprint: str | None = None,
         limit: int = 20,
     ) -> list[StoredLesson]:
         q = query.strip().lower()
@@ -1110,6 +1167,8 @@ class JsonlLessonStore:
                             continue
                     elif ls.project_id != project_id:
                         continue
+                if model_fingerprint is not None and ls.model_scope not in ("all", model_fingerprint):
+                    continue
                 hay = " ".join([ls.lesson_id, ls.rule, " ".join(ls.applicable), " ".join(ls.near_miss)]).lower()
                 if all(t in hay for t in terms):
                     hits.append(ls)
