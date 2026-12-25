@@ -23,6 +23,8 @@ Most LLM memory tools force an awkward trade-off: either keep stuffing more text
 
 ## Getting Started
 
+> **Want step-by-step real-world walkthroughs?** Read the [**User Guide**](docs/user_guide.md) for copy-paste recipes covering Ollama / vLLM / `llama-server` + Open WebUI, writing your first `SKILL.md`, separating projects & models, running `sinter-verify`, and Python integration.
+
 ### 1. Install
 
 ```bash
@@ -101,9 +103,13 @@ with sinter.attach_hf_model(model, engine, layer_id=cal.best_layer_id):
 engine.export_sinter_bin("model.sinter.bin")
 ```
 
-Run the self-contained zero-download demo to see it work immediately on CPU:
+Run the zero-download CPU examples to see both modes work immediately:
 
 ```bash
+# Zero-gradient Unified State-Snapshot + Invisible Auto-Warmup walkthrough (~1s, CPU)
+python3 examples/04_state_snapshot_warmup.py
+
+# 1-layer Sinter + Dual-Mode + .sinter.bin export walkthrough (~1s, CPU)
 python3 examples/01_quickstart_pytorch.py
 ```
 
@@ -177,6 +183,7 @@ gcc -O2 -Wall -Wextra -Werror -std=c99 -Ic examples/03_c99_llamacpp_bridge.c -lm
 
 Want the exact attention-merge math, layer-depth sweep charts, 10,000-memory scaling benchmarks, and full module reference?
 
+* [**User Guide & Real-World Walkthroughs**](docs/user_guide.md) — plain-English step-by-step recipes (`sinter-ui` + `sinter-proxy`, `SKILL.md` template, projects/models, `sinter-verify`, Python warmup).
 * [**Technical Overview & Benchmarks**](SINTER_OVERVIEW.md) — full architecture, exact equations, and multi-model study.
 * [**`llama.cpp` Integration Guide**](docs/llamacpp_integration.md) — step-by-step C99/C++ wiring with `c/sinter_ggml.h`.
 * [**Changelog**](CHANGELOG.md) & [**Contributing**](CONTRIBUTING.md)
