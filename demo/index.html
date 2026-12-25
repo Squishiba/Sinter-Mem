@@ -964,6 +964,7 @@
     <header class="vista-bar">
       <div class="brand">
         <span class="conn-pill"><span class="orb amber" id="connOrb"></span><span id="connTxt">MOCK</span></span>
+        <select class="db-select" id="activeModelSelect" aria-label="Active Model Backend" style="display:none;"></select>
         <div class="vault-user-bar" id="vaultUserBar">
           <span class="vault-user-badge" id="vaultUserBadge">User: -</span>
           <button type="button" class="aqua-btn xs rose" id="vaultLockBtn">Lock</button>
@@ -1985,10 +1986,18 @@ document.querySelectorAll(".mode-btn[data-mode]").forEach((b) => b.onclick = () 
 
 function renderState(st) {
   $("brandName").textContent = st.brand_name || "Sinter • Glass-Box Console";
+  if (Array.isArray(st.backends)) {
+    dbBackends = st.backends;
+  }
+  if (Array.isArray(st.known_models)) {
+    dbKnownModels = st.known_models;
+  }
   if (st.active_model_id) {
     dbActiveModelId = st.active_model_id;
-    syncModelScopeSelect($("dbNewModelScope"), $("dbNewModelScope") ? $("dbNewModelScope").value : "all");
   }
+  renderActiveModelSwitcher();
+  syncModelScopeSelect($("dbNewModelScope"), $("dbNewModelScope") ? $("dbNewModelScope").value : "all");
+  updateCompatibleFilterLabel();
   if (st.skill_sensitivity) {
     renderSkillSensitivity(st.skill_sensitivity);
   }
@@ -2407,17 +2416,80 @@ let dbProjFadeMode = "fade_unused";
 let dbSkillSensitivity = "balanced";
 let dbActiveModelId = "mock-model";
 let dbModelFilter = "all";
+let dbBackends = [];
+let dbKnownModels = [];
+
+function shortModelLabel(mid) {
+  const s = String(mid || "").trim();
+  if (s.length <= 16) return s;
+  return s.slice(0, 15) + "…";
+}
+
+function updateCompatibleFilterLabel() {
+  const btn = document.querySelector('#dbModelFilterPill .sens-btn[data-modelfilter="compatible"]');
+  if (btn) {
+    btn.textContent = `Compatible (${dbActiveModelId || "active"})`;
+  }
+}
+
+function renderActiveModelSwitcher() {
+  const sel = $("activeModelSelect");
+  if (!sel) return;
+  if (!Array.isArray(dbBackends) || dbBackends.length <= 1) {
+    sel.style.display = "none";
+    return;
+  }
+  sel.style.display = "inline-block";
+  sel.innerHTML = dbBackends.map((b) => {
+    const lbl = b.label || b.model_id;
+    const tag = b.supports_kv ? "" : " (prompt)";
+    return `<option value="${esc(b.model_id)}">${esc(lbl + tag)}</option>`;
+  }).join("");
+  if (dbBackends.some((b) => b.model_id === dbActiveModelId)) {
+    sel.value = dbActiveModelId;
+  }
+}
+
+if ($("activeModelSelect")) {
+  $("activeModelSelect").onchange = async (e) => {
+    const nextId = e.target.value;
+    if (!nextId) return;
+    try {
+      const res = await apiFetch("/api/model", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ model_id: nextId }),
+      });
+      const d = await res.json();
+      if (!res.ok || !d.ok) throw new Error(d.error || "switch failed");
+      if (d.active_model_id) dbActiveModelId = d.active_model_id;
+      if (d.state) renderState(d.state);
+      showDbToast(`✓ Switched active model to ${dbActiveModelId}`, false);
+      await loadDbLessons();
+    } catch (err) {
+      showDbToast("Model switch error: " + err.message, true);
+      renderActiveModelSwitcher();
+    }
+  };
+}
 
 function syncModelScopeSelect(sel, currentVal) {
   if (!sel) return;
   const val = (currentVal && String(currentVal).trim()) ? String(currentVal).trim() : "all";
   const modelId = dbActiveModelId || "mock-model";
-  const opts = [
-    `<option value="all">All Models</option>`,
-    `<option value="${esc(modelId)}">This Model Only (${esc(modelId)})</option>`,
-  ];
-  if (val !== "all" && val !== modelId) {
-    opts.push(`<option value="${esc(val)}">Specific Model: ${esc(val)}</option>`);
+  const seen = new Set();
+  const ids = [];
+  const pushId = (x) => {
+    const s = String(x || "").trim();
+    if (s && s !== "all" && !seen.has(s)) { seen.add(s); ids.push(s); }
+  };
+  pushId(modelId);
+  for (const m of (dbKnownModels || [])) pushId(m);
+  if (val !== "all") pushId(val);
+  const opts = [`<option value="all">All Models</option>`];
+  for (const id of ids) {
+    const suffix = id === modelId ? " (active)" : "";
+    opts.push(`<option value="${esc(id)}">${esc(id + suffix)}</option>`);
   }
   sel.innerHTML = opts.join("");
   sel.value = val;
@@ -2691,7 +2763,7 @@ function renderDbList() {
     const typeShort = l.memory_type === "exact_fact" ? "Fact" : (l.memory_type === "skill" ? "Skill" : "Rule");
     const typeShortCls = l.memory_type === "exact_fact" ? "fact" : (l.memory_type === "skill" ? "skill" : "");
     const modelTag = (l.model_scope && l.model_scope !== "all")
-      ? `<span class="db-type-tag fact" title="Scoped to ${esc(l.model_scope)}">Model-only</span>`
+      ? `<span class="db-type-tag fact" title="Scoped to ${esc(l.model_scope)}">${esc(shortModelLabel(l.model_scope))}</span>`
       : "";
     if (!filtered) {
       return `
@@ -2708,7 +2780,7 @@ function renderDbList() {
     const arts = (l.artifacts || []).map((a) => `<span class="db-chip art">${esc(a.model_id)} L${a.layer_id}</span>`).join("");
     const pinBadge = l.pinned ? `<span class="db-badge st-pinned">&#9733;</span>` : "";
     const modelBadge = (l.model_scope && l.model_scope !== "all")
-      ? `<span class="db-badge fact" title="Scoped to ${esc(l.model_scope)}">Model-only</span>`
+      ? `<span class="db-badge fact" title="Scoped to ${esc(l.model_scope)}">${esc(shortModelLabel(l.model_scope))}</span>`
       : "";
     return `
       <div class="db-card${sel}${tomb}" data-lid="${esc(l.lesson_id)}">
@@ -2857,10 +2929,18 @@ async function loadDbLessons() {
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || "failed to query DB");
     dbLessons = data.lessons || [];
+    if (Array.isArray(data.backends)) {
+      dbBackends = data.backends;
+      renderActiveModelSwitcher();
+    }
+    if (Array.isArray(data.known_models)) {
+      dbKnownModels = data.known_models;
+    }
     if (data.active_model_id) {
       dbActiveModelId = data.active_model_id;
-      syncModelScopeSelect($("dbNewModelScope"), $("dbNewModelScope") ? $("dbNewModelScope").value : "all");
     }
+    syncModelScopeSelect($("dbNewModelScope"), $("dbNewModelScope") ? $("dbNewModelScope").value : "all");
+    updateCompatibleFilterLabel();
     if (data.projects) {
       dbProjects = data.projects;
       renderDbProjects();

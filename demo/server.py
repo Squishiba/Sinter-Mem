@@ -382,6 +382,50 @@ class ConsoleLesson:
         }
 
 
+def _parse_backend_specs(
+    raw_backends: list[str] | list[dict[str, Any]] | None,
+    primary_model: str,
+    primary_url: str,
+    *,
+    primary_supports_kv: bool = False,
+) -> list[dict[str, Any]]:
+    """Build deduplicated backend list with primary model first."""
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+
+    def _add(mid: str, url: str, supports_kv: bool, label: str = "") -> None:
+        clean_id = str(mid or "").strip()
+        clean_url = str(url or "").strip().rstrip("/")
+        if not clean_id or clean_id in seen:
+            return
+        seen.add(clean_id)
+        out.append({
+            "model_id": clean_id,
+            "vllm_url": clean_url,
+            "supports_kv": bool(supports_kv),
+            "label": str(label or clean_id).strip() or clean_id,
+        })
+
+    _add(primary_model, primary_url, primary_supports_kv, primary_model)
+    for item in (raw_backends or []):
+        if isinstance(item, dict):
+            _add(
+                item.get("model_id", ""),
+                item.get("vllm_url", primary_url),
+                bool(item.get("supports_kv", False)),
+                str(item.get("label") or item.get("model_id") or ""),
+            )
+            continue
+        spec = str(item or "").strip()
+        if not spec:
+            continue
+        if "=" not in spec:
+            raise ValueError(f"Invalid --backend spec {spec!r}; expected model_id=http://host:port")
+        mid, url = spec.split("=", 1)
+        _add(mid, url, False, mid)
+    return out
+
+
 class ConsoleState:
     """Thread-safe state powering the Glass-Box Memory Console."""
 
@@ -391,6 +435,7 @@ class ConsoleState:
         mock: bool = False,
         vllm_url: str = "http://127.0.0.1:8000",
         model: str = "qwen4-35b",
+        backends: list[str] | list[dict[str, Any]] | None = None,
         layer_id: int = DEFAULT_LAYER_ID,
         hidden_dim: int = DEFAULT_HIDDEN_DIM,
         artifact_dir: str | pathlib.Path | None = None,
@@ -412,6 +457,15 @@ class ConsoleState:
         self.vllm_url = vllm_url.rstrip("/")
         self.model = str(model)
         self.active_model_id = str(getattr(self, "vllm_model", None) or self.model or "mock-model").strip() or "mock-model"
+        self._has_ball7_ckpt = bool(ball7_ckpt is not None and pathlib.Path(ball7_ckpt).exists())
+        self._raw_backends = list(backends or [])
+        self.backends: list[dict[str, Any]] = _parse_backend_specs(
+            self._raw_backends,
+            self.active_model_id,
+            self.vllm_url,
+            primary_supports_kv=self._has_ball7_ckpt,
+        )
+        self.active_supports_kv: bool = bool(self.backends[0]["supports_kv"]) if self.backends else False
         self.layer_id = int(layer_id)
         self.hidden_dim = int(hidden_dim)
         self.artifact_dir = pathlib.Path(artifact_dir) if artifact_dir else None
@@ -493,6 +547,55 @@ class ConsoleState:
         # Hydrate any pre-existing active DB records into the live rack
         self._hydrate_active_from_store()
 
+        # Primary model supports KV when ball7 checkpoint or preloaded lessons exist
+        if self.backends and (self._has_ball7_ckpt or self.lessons):
+            self.backends[0]["supports_kv"] = True
+            if self.active_model_id == self.backends[0]["model_id"]:
+                self.active_supports_kv = True
+
+    def _public_backends(self) -> list[dict[str, Any]]:
+        return [
+            {
+                "model_id": str(b["model_id"]),
+                "label": str(b["label"]),
+                "supports_kv": bool(b["supports_kv"]),
+            }
+            for b in self.backends
+        ]
+
+    def _known_models(self) -> list[str]:
+        out: list[str] = []
+        seen: set[str] = set()
+        for b in self.backends:
+            mid = str(b["model_id"]).strip()
+            if mid and mid not in seen:
+                seen.add(mid)
+                out.append(mid)
+        if self.store is not None:
+            for sl in self.store.list_lessons():
+                sc = str(sl.model_scope or "all").strip()
+                if sc and sc != "all" and sc not in seen:
+                    seen.add(sc)
+                    out.append(sc)
+        return out
+
+    def switch_model(self, model_id: str) -> dict[str, Any]:
+        target_id = str(model_id or "").strip()
+        with self._lock:
+            hit = next((b for b in self.backends if b["model_id"] == target_id), None)
+            if hit is None:
+                raise ValueError("unknown_model")
+            self.model = str(hit["model_id"])
+            self.active_model_id = str(hit["model_id"])
+            self.vllm_url = str(hit["vllm_url"]).rstrip("/")
+            self.active_supports_kv = bool(hit["supports_kv"])
+            return {
+                "ok": True,
+                "active_model_id": self.active_model_id,
+                "supports_kv": self.active_supports_kv,
+                "state": self.get_state(),
+            }
+
     def get_user_state(self, session: Any) -> "ConsoleState":
         """Return an isolated per-user ConsoleState bound to an unlocked vault session."""
         with self._lock:
@@ -505,6 +608,7 @@ class ConsoleState:
                 mock=self.mock,
                 vllm_url=self.vllm_url,
                 model=self.model,
+                backends=list(self.backends),
                 layer_id=self.layer_id,
                 hidden_dim=self.hidden_dim,
                 default_tab=self.default_tab,
@@ -1093,16 +1197,23 @@ class ConsoleState:
         *,
         memory_on: bool,
         active_lessons: list[ConsoleLesson],
+        injected_prompt_text: str = "",
     ) -> dict[str, Any]:
+        messages: list[dict[str, str]] = []
+        extra_toks = 0
+        if memory_on and not self.active_supports_kv and injected_prompt_text:
+            messages.append({"role": "system", "content": injected_prompt_text})
+            extra_toks = max(1, len(injected_prompt_text.split()) * 4 // 3)
+        messages.append({"role": "user", "content": prompt})
         payload: dict[str, Any] = {
             "model": self.model,
-            "messages": [{"role": "user", "content": prompt}],
+            "messages": messages,
             "temperature": 0.0,
             "max_tokens": 512,
             "chat_template_kwargs": {"enable_thinking": False},
         }
         artifact_ids = list(dict.fromkeys(l.artifact_sha256 for l in active_lessons if l.artifact_sha256))
-        if memory_on and artifact_ids:
+        if memory_on and self.active_supports_kv and artifact_ids:
             eff_gain = float(active_lessons[0].last_gain_applied or active_lessons[0].gain)
             payload["vllm_xargs"] = {
                 "attn_memory": json.dumps(
@@ -1135,7 +1246,7 @@ class ConsoleState:
             "text": text,
             "prompt_tokens": p_toks,
             "completion_tokens": c_toks,
-            "extra_prompt_tokens": 0,
+            "extra_prompt_tokens": extra_toks,
             "decode_tps": tps,
             "latency_ms": round(elapsed_s * 1000.0, 1),
             "memory_on": memory_on,
@@ -1272,10 +1383,40 @@ class ConsoleState:
             if fire_ids:
                 self.lifecycle.record_fire(fire_ids, project_id=project_id)
 
-        # Step C: Generation (zero system prompt!)
-        gen_fn = self._generate_mock if self.mock else self._generate_live
-        resp_off = gen_fn(message, memory_on=False, active_lessons=[]) if mode in ("off", "compare") else None
-        resp_on = gen_fn(message, memory_on=True, active_lessons=active_lessons) if mode in ("on", "compare") else None
+        # Step C: Generation (zero system prompt for KV backends; gated fallback otherwise)
+        injected_prompt_text = ""
+        if not self.mock and not self.active_supports_kv and mode in ("on", "compare"):
+            rules_txt: list[str] = []
+            facts_txt: list[str] = []
+            by_id = {r.lesson_id: r for r in scoped_rows}
+            for lid in active_ids:
+                sr = by_id.get(lid)
+                if sr is None or sr.memory_type == "skill":
+                    continue
+                if sr.memory_type == "exact_fact":
+                    facts_txt.append(f"- {sr.rule}")
+                else:
+                    rules_txt.append(f"- {sr.rule}")
+            blocks: list[str] = []
+            if rules_txt:
+                blocks.append("[Standing Rules]\n" + "\n".join(rules_txt))
+            if facts_txt:
+                blocks.append("[Verified Memory]\n" + "\n".join(facts_txt))
+            if skill_res is not None and skill_res.injected_text:
+                blocks.append(skill_res.injected_text)
+            injected_prompt_text = "\n\n".join(blocks)
+
+        if self.mock:
+            resp_off = self._generate_mock(message, memory_on=False, active_lessons=[]) if mode in ("off", "compare") else None
+            resp_on = self._generate_mock(message, memory_on=True, active_lessons=active_lessons) if mode in ("on", "compare") else None
+        else:
+            resp_off = self._generate_live(message, memory_on=False, active_lessons=[]) if mode in ("off", "compare") else None
+            resp_on = self._generate_live(
+                message,
+                memory_on=True,
+                active_lessons=active_lessons,
+                injected_prompt_text=injected_prompt_text,
+            ) if mode in ("on", "compare") else None
 
         with self._lock:
             if resp_off is not None:
@@ -1617,6 +1758,8 @@ class ConsoleState:
                 "counts": self._db_counts(project_id=pid_filter, include_global=include_global),
                 "projects": self.db_list_projects()["projects"],
                 "active_model_id": self.active_model_id,
+                "backends": self._public_backends(),
+                "known_models": self._known_models(),
                 "db_path": self.db_path,
                 "fts5": bool(getattr(self.store, "has_fts5", False)),
             }
@@ -1957,6 +2100,9 @@ class ConsoleState:
                     "vllm_url": self.vllm_url,
                     "model": self.model,
                     "active_model_id": self.active_model_id,
+                    "active_supports_kv": self.active_supports_kv,
+                    "backends": self._public_backends(),
+                    "known_models": self._known_models(),
                     "layer_id": self.layer_id,
                     "artifact_dir": None,
                     "active_lesson_count": 0,
@@ -1989,6 +2135,9 @@ class ConsoleState:
                 "vllm_url": self.vllm_url,
                 "model": self.model,
                 "active_model_id": self.active_model_id,
+                "active_supports_kv": self.active_supports_kv,
+                "backends": self._public_backends(),
+                "known_models": self._known_models(),
                 "layer_id": self.layer_id,
                 "artifact_dir": (str(self.artifact_dir) if self.artifact_dir else None),
                 "active_lesson_count": sum(1 for l in self.lessons.values() if l.enabled),
@@ -2213,7 +2362,9 @@ def _make_handler(state: ConsoleState) -> type[BaseHTTPRequestHandler]:
                 target = self._require_target()
                 if target is None:
                     return
-                if path == "/api/chat":
+                if path == "/api/model":
+                    self._send_json(200, target.switch_model(str(req.get("model_id", ""))))
+                elif path == "/api/chat":
                     self._send_json(200, target.handle_chat(req))
                 elif path == "/api/toggle_lesson":
                     self._send_json(200, target.toggle_lesson(req))
@@ -2256,6 +2407,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--mock", action="store_true", help="Run offline deterministic mock backend")
     p.add_argument("--vllm-url", default="http://127.0.0.1:8000")
     p.add_argument("--model", default="qwen4-35b")
+    p.add_argument("--backend", action="append", default=[], help="Additional backend model_id=http://host:port (repeatable)")
     p.add_argument("--layer-id", type=int, default=DEFAULT_LAYER_ID)
     p.add_argument("--artifact-dir", default=None)
     p.add_argument("--lessons-jsonl", default=None)
@@ -2271,6 +2423,7 @@ def main(argv: list[str] | None = None) -> int:
         mock=args.mock,
         vllm_url=args.vllm_url,
         model=args.model,
+        backends=args.backend,
         layer_id=args.layer_id,
         artifact_dir=args.artifact_dir,
         lessons_jsonl_path=args.lessons_jsonl,

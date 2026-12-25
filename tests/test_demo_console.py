@@ -571,7 +571,7 @@ def test_model_scoped_memories_endpoints():
             assert "https://" not in html and "http://" not in html
             for bad_glyph in ("\u23ee", "\u23f8", "\u23ed", "\u274c", "\u2715", "\U0001f9ea", "\u25b8"):
                 assert bad_glyph not in html, f"Disallowed tofu glyph found: {bad_glyph!r}"
-            for needle in ("All Models", "This Model Only", "Compatible Only", "Model-only", "dbInspModelScope", "dbNewModelScope", "dbModelFilterPill"):
+            for needle in ("All Models", "(active)", "Compatible Only", "dbInspModelScope", "dbNewModelScope", "dbModelFilterPill"):
                 assert needle in html, f"Missing UI marker: {needle!r}"
 
             # 2. active_model_id exposed in /api/state and /api/db/lessons
@@ -801,6 +801,115 @@ def test_multi_user_vault_ui_isolation():
     print("[PASS] test_multi_user_vault_ui_isolation (401 gates, encrypted unlock/lock, alice/bob isolation, ui_cli --vault-dir)")
 
 
+def test_multi_backend_model_switcher():
+    import subprocess
+
+    with tempfile.TemporaryDirectory() as tmp:
+        db_path = pathlib.Path(tmp) / "backends.db"
+        state = ConsoleState(
+            mock=True,
+            model="qwen4-35b",
+            vllm_url="http://127.0.0.1:9991",
+            backends=["nemochonk-nano-95b-a7b=http://127.0.0.1:9992"],
+            db_path=db_path,
+            default_tab="db",
+            brand_name="Sinter Switcher Test",
+        )
+        httpd = build_server("127.0.0.1", 0, state)
+        port = httpd.server_address[1]
+        base = f"http://127.0.0.1:{port}"
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        try:
+            # 1. HTML hygiene & switcher marker
+            code, html = _http_get(f"{base}/")
+            assert code == 200
+            assert "https://" not in html and "http://" not in html
+            for bad_glyph in ("\u23ee", "\u23f8", "\u23ed", "\u274c", "\u2715", "\U0001f9ea", "\u25b8"):
+                assert bad_glyph not in html, f"Disallowed tofu glyph found: {bad_glyph!r}"
+            assert 'id="activeModelSelect"' in html and "/api/model" in html
+
+            # 2. /api/state exposes safe backends (no raw URLs) & known_models
+            _, raw_st = _http_get(f"{base}/api/state")
+            st = json.loads(raw_st)
+            assert st["active_model_id"] == "qwen4-35b"
+            b_ids = [b["model_id"] for b in st["backends"]]
+            assert b_ids == ["qwen4-35b", "nemochonk-nano-95b-a7b"]
+            assert st["backends"][0]["supports_kv"] is True
+            assert st["backends"][1]["supports_kv"] is False
+            assert all("vllm_url" not in b for b in st["backends"])
+            assert "qwen4-35b" in st["known_models"] and "nemochonk-nano-95b-a7b" in st["known_models"]
+
+            # 3. Upsert model-scoped memories (plus one custom model scope)
+            _http_post(f"{base}/api/db/upsert", {
+                "lesson_id": "QW-ONLY",
+                "rule": "Apply qwenalpha formatting rule.",
+                "model_scope": "qwen4-35b",
+            })
+            _http_post(f"{base}/api/db/upsert", {
+                "lesson_id": "NC-ONLY",
+                "rule": "Apply nemobeta formatting rule.",
+                "model_scope": "nemochonk-nano-95b-a7b",
+            })
+            _http_post(f"{base}/api/db/upsert", {
+                "lesson_id": "CUSTOM-ONLY",
+                "rule": "Custom model rule.",
+                "model_scope": "llama3-70b",
+            })
+
+            _, raw_l = _http_get(f"{base}/api/db/lessons")
+            dl = json.loads(raw_l)
+            assert "llama3-70b" in dl["known_models"]
+
+            # 4. On qwen4-35b, QW-ONLY fires and NC-ONLY does NOT
+            _, c_qw = _http_post(f"{base}/api/chat", {
+                "message": "qwenalpha formatting rule and nemobeta formatting rule",
+                "mode": "on",
+            })
+            assert "QW-ONLY" in c_qw["active_lesson_ids"]
+            assert "NC-ONLY" not in c_qw["active_lesson_ids"]
+
+            # 5. Unknown model returns 400 {"error": "unknown_model"}
+            try:
+                _http_post(f"{base}/api/model", {"model_id": "does-not-exist"})
+                raise AssertionError("Expected 400 for unknown model")
+            except urllib.error.HTTPError as exc:
+                assert exc.code == 400
+                assert json.loads(exc.read().decode("utf-8"))["error"] == "unknown_model"
+
+            # 6. Switch to nemochonk-nano-95b-a7b -> NC-ONLY fires, QW-ONLY does NOT
+            _, sw = _http_post(f"{base}/api/model", {"model_id": "nemochonk-nano-95b-a7b"})
+            assert sw["ok"] is True
+            assert sw["active_model_id"] == "nemochonk-nano-95b-a7b"
+            assert sw["supports_kv"] is False
+            assert sw["state"]["active_model_id"] == "nemochonk-nano-95b-a7b"
+
+            _, raw_comp = _http_get(f"{base}/api/db/lessons?model_fingerprint=nemochonk-nano-95b-a7b")
+            comp_ids = {l["lesson_id"] for l in json.loads(raw_comp)["lessons"]}
+            assert "NC-ONLY" in comp_ids and "QW-ONLY" not in comp_ids and "CUSTOM-ONLY" not in comp_ids
+
+            _, c_nc = _http_post(f"{base}/api/chat", {
+                "message": "qwenalpha formatting rule and nemobeta formatting rule",
+                "mode": "on",
+            })
+            assert "NC-ONLY" in c_nc["active_lesson_ids"]
+            assert "QW-ONLY" not in c_nc["active_lesson_ids"]
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+            state.close()
+
+        # 7. ui_cli --help lists --backend
+        proc = subprocess.run(
+            [sys.executable, "-m", "universal_attn_memory.ui_cli", "--help"],
+            capture_output=True, text=True, check=True,
+            env={**os.environ, "PYTHONPATH": str(PKG_ROOT)},
+        )
+        assert "--backend" in proc.stdout
+
+    print("[PASS] test_multi_backend_model_switcher (backends, known_models, /api/model switch, 400 unknown, chat isolation, ui_cli --backend)")
+
+
 if __name__ == "__main__":
     test_demo_console_end_to_end()
     test_ball7_ckpt_preload_export()
@@ -808,4 +917,5 @@ if __name__ == "__main__":
     test_skills_and_self_tuning_endpoints()
     test_model_scoped_memories_endpoints()
     test_multi_user_vault_ui_isolation()
+    test_multi_backend_model_switcher()
     print("\nALL_DEMO_CONSOLE_CPU_TESTS_PASSED")

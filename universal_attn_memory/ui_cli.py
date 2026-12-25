@@ -22,6 +22,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     p.add_argument("--vllm-url", default=None, help="Optional live OpenAI-compatible vLLM URL (runs offline --mock if omitted)")
     p.add_argument("--mock", action="store_true", help="Force offline mock backend")
     p.add_argument("--model", default="sinter-model")
+    p.add_argument("--backend", action="append", default=[], help="Additional backend model_id=http://host:port (repeatable)")
     p.add_argument("--layer-id", type=int, default=demo_server.DEFAULT_LAYER_ID)
     p.add_argument("--artifact-dir", default=None)
     p.add_argument("--lessons-jsonl", default=None)
@@ -51,6 +52,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         forwarded.extend(["--ball7-ckpt", str(args.ball7_ckpt)])
     if args.vault_dir:
         forwarded.extend(["--vault-dir", str(args.vault_dir), "--idle-timeout-s", str(args.idle_timeout_s)])
+    for spec in (args.backend or []):
+        forwarded.extend(["--backend", str(spec)])
     return demo_server.main(forwarded)
 
 
