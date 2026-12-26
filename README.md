@@ -62,21 +62,30 @@ sinter-verify --model <hf_model_id_or_path> --quick
 sinter-verify --model <hf_model_id_or_path> --out report.json
 ```
 
-### 4. Drop-In OpenAI Proxy (Single-User or Multi-User Encrypted Vaults)
+### 4. One Unified Gateway for Every Harness & Model (`sinter serve` + `sinter mcp`)
 
-Point any existing chat UI or agent at Sinter's built-in proxy so it automatically routes memories from the same `sinter.db` file (or per-user encrypted vaults):
+Instead of running separate proxies per backend, start **one** Sinter Gateway on **one** port (`:8770`) that hosts the Win98 UI, all your local servers (vLLM / `llama-server` / Ollama), and all your hosted APIs (Anthropic / OpenAI / OpenRouter / Gemini) behind a single shared database or encrypted multi-user vault:
 
 ```bash
-# Single-user mode:
-sinter-proxy --upstream http://127.0.0.1:8000 --db sinter.db --port 8770 --fallback-prompt-inject
+# 1. Guided setup (explicitly asks permission before scanning ports or wiring OpenCode,
+#    Claude Code, Codex, or Continue; always saves .bak backups; Transparent mode = zero duplicate models!)
+sinter setup
 
-# Multi-user encrypted mode (each user authenticates with their Bearer API key):
-sinter-vault --vault-dir ./vaults create-user alice
-sinter-proxy --upstream http://127.0.0.1:8000 --vault-dir ./vaults --port 8770 --fallback-prompt-inject
-sinter-ui --vault-dir ./vaults --port 8765
+# 2. Start ONE unified gateway (Win98 UI at / + OpenAI /v1 + Responses + Anthropic /v1/messages)
+sinter serve --config sinter.toml
+
+# 3. Universal shell routing for ANY CLI harness or SDK (zero config edits):
+eval "$(sinter env)"         # routes every CLI/SDK in this shell transparently
+sinter wrap claude           # or wrap one command with auto git-repo project scoping
+
+# Or print manual copy-paste snippets for any harness:
+sinter connect opencode      # or: claude-code | codex | continue | openwebui | cursor | mcp
 ```
 
-Send requests to `http://127.0.0.1:8770/v1/chat/completions` (streaming supported). Pass optional `X-Sinter-Project: my-repo`, `X-Sinter-Model: <model-id>`, or `X-Sinter-Skill-Sensitivity: strict|balanced|lenient` headers to isolate memories by project or model. In multi-user mode, pass each user's token in `Authorization: Bearer <token>` (the standard API key field in OpenCode, Open WebUI, and Continue).
+- **Zero mode fissure:** Local backends with compiled Sinter KV/SSM artifacts automatically get **0-token KV/SSM injection**; uncompiled local models and hosted APIs automatically get the **local CPU semantic gate** (`all-MiniLM-L6-v2`, ~5–12 ms/turn, zero GPU) + **cache-safe tail injection** (Pinned rules in the stable system prefix, dynamic memories in `<sinter_memory>` on the latest user turn so provider prompt caches stay hot, and **0 tokens on idle turns**).
+- **Header-free project & backend routing:** Harnesses that can't set custom HTTP headers can scope directly in the URL — e.g. `http://127.0.0.1:8770/p/my-repo/v1` or `http://127.0.0.1:8770/b/anthropic`.
+- **OAuth / locked harnesses (`sinter-mcp`):** For clients where you can't override `baseURL` (Claude Desktop, Antigravity, etc.), run `sinter mcp --db sinter.db` (or `--vault-dir ./vaults`) to expose the exact same vault and semantic gate over stdio MCP (`sinter_recall`, `sinter_remember`, `sinter_tune`, `sinter_forget`, `sinter_list`).
+- **Multi-user encrypted vaults:** Create per-user AES-256-GCM vaults with `sinter-vault --vault-dir ./vaults create-user alice` and set `vault_dir = "./vaults"` in `sinter.toml` — both the Win98 UI and every proxy/MCP route enforce strict per-user isolation (`X-Sinter-Token` or `Authorization: Bearer <token>`, never leaking vault tokens to upstream APIs).
 
 ### 5. Attach Directly to PyTorch / HuggingFace
 

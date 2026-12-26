@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import math
+import os
 import pathlib
 import re
 import threading
@@ -25,6 +26,7 @@ import urllib.request
 
 from .auto_mint import build_distill_prompt, make_openai_distill_fn, parse_distill_response
 from .lifecycle import MemoryLifecycleManager
+from .semantic_router import SemanticSidecarRouter, build_default_embedder
 from .skills import SKILL_SENSITIVITY_PRESETS, SkillEntry, SkillRouter
 from .state_snapshot import fingerprint_from_model_name
 from .store import SQLiteLessonStore, StoredLesson
@@ -126,7 +128,24 @@ def _extract_latest_user_text(payload: dict[str, Any]) -> str:
                     parts = [
                         str(item.get("text", ""))
                         for item in content
-                        if isinstance(item, dict) and item.get("type") == "text"
+                        if isinstance(item, dict) and item.get("type") in ("text", "input_text")
+                    ]
+                    return " ".join(parts)
+    # OpenAI Responses API (/v1/responses)
+    inp = payload.get("input")
+    if isinstance(inp, str):
+        return inp
+    if isinstance(inp, list):
+        for item in reversed(inp):
+            if isinstance(item, dict) and str(item.get("role", "")).lower() == "user":
+                content = item.get("content", "")
+                if isinstance(content, str):
+                    return content
+                if isinstance(content, list):
+                    parts = [
+                        str(p.get("text", ""))
+                        for p in content
+                        if isinstance(p, dict) and p.get("type") in ("input_text", "text")
                     ]
                     return " ".join(parts)
     prompt = payload.get("prompt")
@@ -135,22 +154,149 @@ def _extract_latest_user_text(payload: dict[str, Any]) -> str:
     return ""
 
 
-def _inject_context_block(payload: dict[str, Any], block: str) -> None:
+def _is_internal_utility_request(payload: dict[str, Any]) -> bool:
+    """Skip memory injection/accounting on harness background utility calls (e.g. title generation)."""
+    sys_texts: list[str] = []
+    if isinstance(payload.get("system"), str):
+        sys_texts.append(payload["system"])
+    elif isinstance(payload.get("system"), list):
+        for b in payload["system"]:
+            if isinstance(b, dict) and isinstance(b.get("text"), str):
+                sys_texts.append(b["text"])
+    if isinstance(payload.get("instructions"), str):
+        sys_texts.append(payload["instructions"])
+    for container_key in ("messages", "input"):
+        items = payload.get(container_key)
+        if isinstance(items, list):
+            for it in items[:2]:
+                if isinstance(it, dict) and str(it.get("role", "")).lower() in ("system", "developer"):
+                    c = it.get("content", "")
+                    if isinstance(c, str):
+                        sys_texts.append(c)
+                    elif isinstance(c, list):
+                        for p in c:
+                            if isinstance(p, dict) and isinstance(p.get("text"), str):
+                                sys_texts.append(p["text"])
+    joined = " ".join(sys_texts).lstrip().lower()
+    return joined.startswith("you are a title generator")
+
+
+def _inject_context_block(
+    payload: dict[str, Any],
+    block: str,
+    *,
+    is_anthropic: bool = False,
+    is_responses: bool = False,
+) -> None:
+    """Inject a text block into the system prompt (OpenAI Chat, Responses, or Anthropic)."""
     if not block:
         return
+    if is_anthropic:
+        sys_val = payload.get("system")
+        if not sys_val:
+            payload["system"] = block
+        elif isinstance(sys_val, str):
+            payload["system"] = f"{block}\n\n{sys_val}"
+        elif isinstance(sys_val, list):
+            new_sys = [{"type": "text", "text": block}] + list(sys_val)
+            payload["system"] = new_sys
+        else:
+            payload["system"] = f"{block}\n\n{sys_val}"
+        return
+
+    if is_responses:
+        instr = payload.get("instructions")
+        if isinstance(instr, str) and instr:
+            payload["instructions"] = f"{block}\n\n{instr}"
+            return
+        inp = payload.get("input")
+        if isinstance(inp, list):
+            new_inp = list(inp)
+            if new_inp and isinstance(new_inp[0], dict) and str(new_inp[0].get("role", "")).lower() in ("developer", "system"):
+                orig = new_inp[0].get("content", "")
+                if isinstance(orig, list):
+                    new_inp[0] = {**new_inp[0], "content": [{"type": "input_text", "text": block}] + list(orig)}
+                else:
+                    orig_s = str(orig)
+                    new_inp[0] = {**new_inp[0], "content": f"{block}\n\n{orig_s}" if orig_s else block}
+            else:
+                new_inp.insert(0, {"role": "developer", "content": block})
+            payload["input"] = new_inp
+            return
+        payload["instructions"] = block
+        return
+
     messages = payload.get("messages")
     if isinstance(messages, list):
         new_msgs = list(messages)
         if new_msgs and isinstance(new_msgs[0], dict) and str(new_msgs[0].get("role", "")).lower() == "system":
-            orig = str(new_msgs[0].get("content", ""))
-            merged = f"{block}\n\n{orig}" if orig else block
-            new_msgs[0] = {**new_msgs[0], "content": merged}
+            orig = new_msgs[0].get("content", "")
+            if isinstance(orig, list):
+                new_msgs[0] = {**new_msgs[0], "content": [{"type": "text", "text": block}] + list(orig)}
+            else:
+                orig_s = str(orig)
+                merged = f"{block}\n\n{orig_s}" if orig_s else block
+                new_msgs[0] = {**new_msgs[0], "content": merged}
         else:
             new_msgs.insert(0, {"role": "system", "content": block})
         payload["messages"] = new_msgs
         return
     if isinstance(payload.get("prompt"), str):
         payload["prompt"] = f"{block}\n\n{payload['prompt']}"
+
+
+def _inject_tail_user_block(payload: dict[str, Any], block: str, *, is_responses: bool = False) -> None:
+    """Append dynamic turn-scoped memories to the latest user turn (prompt-cache safe).
+
+    Leaves the system prompt and all earlier conversation turns byte-for-byte
+    identical so Anthropic/OpenAI/Gemini prefix prompt caching stays 100% hot.
+    """
+    if not block:
+        return
+    wrapped = f"<sinter_memory>\n{block}\n</sinter_memory>"
+    if is_responses:
+        inp = payload.get("input")
+        if isinstance(inp, str):
+            payload["input"] = f"{inp}\n\n{wrapped}" if inp else wrapped
+            return
+        if isinstance(inp, list):
+            new_inp = list(inp)
+            for idx in range(len(new_inp) - 1, -1, -1):
+                item = new_inp[idx]
+                if isinstance(item, dict) and str(item.get("role", "")).lower() == "user":
+                    orig = item.get("content", "")
+                    if isinstance(orig, list):
+                        new_inp[idx] = {**item, "content": list(orig) + [{"type": "input_text", "text": f"\n\n{wrapped}"}]}
+                    else:
+                        orig_s = str(orig)
+                        new_inp[idx] = {**item, "content": f"{orig_s}\n\n{wrapped}" if orig_s else wrapped}
+                    payload["input"] = new_inp
+                    return
+            new_inp.append({"role": "user", "content": wrapped})
+            payload["input"] = new_inp
+            return
+
+    messages = payload.get("messages")
+    if isinstance(messages, list):
+        new_msgs = list(messages)
+        for idx in range(len(new_msgs) - 1, -1, -1):
+            msg = new_msgs[idx]
+            if isinstance(msg, dict) and str(msg.get("role", "")).lower() == "user":
+                orig = msg.get("content", "")
+                if isinstance(orig, list):
+                    new_msgs[idx] = {**msg, "content": list(orig) + [{"type": "text", "text": f"\n\n{wrapped}"}]}
+                else:
+                    orig_s = str(orig)
+                    merged = f"{orig_s}\n\n{wrapped}" if orig_s else wrapped
+                    new_msgs[idx] = {**msg, "content": merged}
+                payload["messages"] = new_msgs
+                return
+        # Fallback if no user message exists yet
+        new_msgs.append({"role": "user", "content": wrapped})
+        payload["messages"] = new_msgs
+        return
+    if isinstance(payload.get("prompt"), str):
+        payload["prompt"] = f"{payload['prompt']}\n\n{wrapped}"
 
 
 @dataclass
@@ -172,18 +318,40 @@ class SinterProxyConfig:
     vault_dir: str = ""
     require_auth: bool = False
     idle_timeout_s: float = 1800.0
+    # Hosted-model & semantic sidecar options (backwards-compatible defaults)
+    injection_mode: str = "system"  # "system" | "cache_safe"
+    router_mode: str = "keyword"  # "keyword" | "semantic"
+    embed_model: str = ""
+    embed_local_only: bool = False
+    hosted_mode: bool = False
+    upstream_api_key_env: str = ""
 
 
 class SinterOpenAIProxy:
-    """Thread-safe coordinator backing the drop-in OpenAI-compatible HTTP proxy."""
+    """Thread-safe coordinator backing the drop-in OpenAI & Anthropic HTTP proxy."""
 
     def __init__(
         self,
         config: SinterProxyConfig,
         *,
         router_fn: Callable[[str, Sequence[StoredLesson]], list[StoredLesson]] | None = None,
+        semantic_router: SemanticSidecarRouter | None = None,
     ) -> None:
         self.config = config
+        if config.hosted_mode:
+            # Hosted preset: cache-safe tail injection + local CPU semantic router + text behaviors.
+            if config.injection_mode == "system":
+                config.injection_mode = "cache_safe"
+            if config.router_mode == "keyword":
+                config.router_mode = "semantic"
+            config.enable_vllm_attn_memory = False
+            config.fallback_prompt_inject = True
+        if not config.api_key and config.upstream_api_key_env:
+            env_val = os.environ.get(config.upstream_api_key_env, "").strip()
+            if env_val:
+                config.api_key = env_val
+        self.injection_mode = config.injection_mode if config.injection_mode in ("system", "cache_safe") else "system"
+        self.router_mode = config.router_mode if config.router_mode in ("keyword", "semantic") else "keyword"
         self.upstream_base = config.upstream_url.rstrip("/")
         self.multi_user = bool(config.vault_dir)
         self.vault_manager = None
@@ -200,7 +368,24 @@ class SinterOpenAIProxy:
             self.store = SQLiteLessonStore(config.db_path)
             self.lifecycle = MemoryLifecycleManager(store=self.store)
             self.skill_router = SkillRouter(feature_dim=1, sensitivity="balanced")
-        self.router_fn = router_fn if router_fn is not None else default_keyword_router
+
+        self.semantic_router: SemanticSidecarRouter | None = semantic_router
+        if self.semantic_router is None and router_fn is None and self.router_mode == "semantic":
+            embedder = build_default_embedder(
+                config.embed_model,
+                local_files_only=config.embed_local_only,
+                allow_fallback=True,
+            )
+            self.semantic_router = SemanticSidecarRouter(embedder=embedder)
+
+        if router_fn is not None:
+            self.router_fn = router_fn
+        elif self.semantic_router is not None:
+            self.router_fn = self.semantic_router
+            self.router_mode = "semantic"
+        else:
+            self.router_fn = default_keyword_router
+
         self.current_model_id: str = str(config.model_id or "")
         self.current_model_fingerprint: str = (
             fingerprint_from_model_name(self.current_model_id) if self.current_model_id else ""
@@ -231,11 +416,15 @@ class SinterOpenAIProxy:
     def _extract_bearer_token(self, headers: Any) -> str:
         if headers is None:
             return ""
+        # Check X-Sinter-Token first so clients talking to hosted APIs can
+        # keep Authorization / x-api-key dedicated to their upstream API key.
+        x_tok = headers.get("X-Sinter-Token")
+        if x_tok and str(x_tok).strip():
+            return str(x_tok).strip()
         auth = headers.get("Authorization")
         if auth and str(auth).lower().startswith("bearer "):
             return str(auth)[7:].strip()
-        x_tok = headers.get("X-Sinter-Token")
-        return str(x_tok).strip() if x_tok else ""
+        return ""
 
     def _lookup_artifact_ref(self, lesson_id: str, model_id: str, *, store: Any = None):
         target_store = store if store is not None else self.store
@@ -303,11 +492,14 @@ class SinterOpenAIProxy:
         headers: Any,
         *,
         user_session: Any = None,
+        api_format: str = "openai",
     ) -> tuple[dict[str, Any], dict[str, str]]:
-        """Augment an OpenAI request payload in-place copy & return diagnostic headers."""
+        """Augment an OpenAI or Anthropic request payload & return diagnostic headers."""
         out_payload = dict(payload)
+        is_anthropic = (api_format == "anthropic")
+        is_responses = (api_format == "responses")
         project_id = self._resolve_project_id(headers, out_payload)
-        # Strip proxy-only fields before forwarding to strict OpenAI upstreams.
+        # Strip proxy-only fields before forwarding to strict upstreams.
         out_payload.pop("sinter_project", None)
         if isinstance(out_payload.get("extra_body"), dict) and "sinter_project" in out_payload["extra_body"]:
             eb = dict(out_payload["extra_body"])
@@ -316,6 +508,20 @@ class SinterOpenAIProxy:
                 out_payload["extra_body"] = eb
             else:
                 out_payload.pop("extra_body", None)
+
+        if _is_internal_utility_request(out_payload):
+            diag_skip = {
+                "X-Sinter-Project": project_id,
+                "X-Sinter-Model": str(out_payload.get("model") or ""),
+                "X-Sinter-Skipped": "utility",
+                "X-Sinter-Active-Behaviors": "",
+                "X-Sinter-Active-Facts": "",
+                "X-Sinter-Active-Skills": "",
+                "X-Sinter-Maybe-Skills": "",
+            }
+            if user_session is not None:
+                diag_skip["X-Sinter-User"] = user_session.user_id
+            return out_payload, diag_skip
 
         eff_store = user_session.store if user_session is not None else self.store
         eff_lifecycle = user_session.lifecycle if user_session is not None else self.lifecycle
@@ -330,13 +536,24 @@ class SinterOpenAIProxy:
                 self.current_model_id = req_model
                 self.current_model_fingerprint = fingerprint_from_model_name(req_model)
         cur_model_fp = self.current_model_fingerprint
-        raw_sess = headers.get("X-Sinter-Session") if headers is not None else None
+        raw_sess = (
+            headers.get("X-Sinter-Session")
+            or headers.get("x-opencode-session")
+            if headers is not None
+            else None
+        )
         session_id = str(raw_sess or "default").strip() or "default"
         raw_sens = headers.get("X-Sinter-Skill-Sensitivity") if headers is not None else None
         sens_override = (
             str(raw_sens).strip().lower()
             if (raw_sens and str(raw_sens).strip().lower() in SKILL_SENSITIVITY_PRESETS)
             else None
+        )
+        raw_inj = headers.get("X-Sinter-Injection-Mode") if headers is not None else None
+        eff_inj_mode = (
+            str(raw_inj).strip().lower()
+            if (raw_inj and str(raw_inj).strip().lower() in ("system", "cache_safe"))
+            else self.injection_mode
         )
 
         with eff_lock:
@@ -366,38 +583,57 @@ class SinterOpenAIProxy:
             non_skill_lessons = [ls for ls in scoped_lessons if ls.memory_type != "skill"]
             matched = self.router_fn(user_text, non_skill_lessons) if user_text else []
 
-            # Hydrate active skill entries into SkillRouter (preserving hysteresis latches).
-            live_skill_ids = {ls.lesson_id for ls in skill_lessons}
-            for stale_sid in list(eff_sr.skills.keys()):
-                if stale_sid not in live_skill_ids:
-                    eff_sr.skills.pop(stale_sid, None)
-            for ls in skill_lessons:
-                meta = ls.metadata or {}
-                entry = SkillEntry(
-                    skill_id=ls.lesson_id,
-                    name=str(meta.get("name") or ls.lesson_id),
-                    description=str(meta.get("description") or ""),
-                    body=ls.rule,
-                    triggers=list(ls.applicable),
-                    near_misses=list(ls.near_miss),
-                    project_id=ls.project_id,
-                    explicit_aliases=[str(x) for x in (meta.get("explicit_aliases") or meta.get("aliases") or [])],
-                    tau_high=(ls.custom_threshold if ls.custom_threshold is not None else (None if meta.get("tau_high") is None else float(meta["tau_high"]))),
-                    tau_maybe=(None if meta.get("tau_maybe") is None else float(meta["tau_maybe"])),
-                    pinned=ls.pinned,
-                )
-                eff_sr.skills[entry.skill_id] = entry
-            skill_res = (
-                eff_sr.route_text(
+            if self.semantic_router is not None and skill_lessons and user_text:
+                skill_session_key = f"{user_session.user_id}:{session_id}" if user_session is not None else session_id
+                skill_res = self.semantic_router.route_skills(
                     user_text,
+                    skill_lessons,
                     project_id=project_id,
-                    session_id=session_id,
-                    allowed_skill_ids=list(live_skill_ids),
+                    session_id=skill_session_key,
                     sensitivity=sens_override,
                 )
-                if (user_text and skill_lessons)
-                else None
-            )
+            else:
+                # Hydrate active skill entries into SkillRouter (preserving hysteresis latches).
+                live_skill_ids = {ls.lesson_id for ls in skill_lessons}
+                for stale_sid in list(eff_sr.skills.keys()):
+                    if stale_sid not in live_skill_ids:
+                        eff_sr.skills.pop(stale_sid, None)
+                for ls in skill_lessons:
+                    meta = ls.metadata or {}
+                    entry = SkillEntry(
+                        skill_id=ls.lesson_id,
+                        name=str(meta.get("name") or ls.lesson_id),
+                        description=str(meta.get("description") or ""),
+                        body=ls.rule,
+                        triggers=list(ls.applicable),
+                        near_misses=list(ls.near_miss),
+                        project_id=ls.project_id,
+                        explicit_aliases=[str(x) for x in (meta.get("explicit_aliases") or meta.get("aliases") or [])],
+                        tau_high=(ls.custom_threshold if ls.custom_threshold is not None else (None if meta.get("tau_high") is None else float(meta["tau_high"]))),
+                        tau_maybe=(None if meta.get("tau_maybe") is None else float(meta["tau_maybe"])),
+                        pinned=ls.pinned,
+                    )
+                    eff_sr.skills[entry.skill_id] = entry
+                skill_res = (
+                    eff_sr.route_text(
+                        user_text,
+                        project_id=project_id,
+                        session_id=session_id,
+                        allowed_skill_ids=list(live_skill_ids),
+                        sensitivity=sens_override,
+                    )
+                    if (user_text and skill_lessons)
+                    else None
+                )
+
+        # In cache_safe mode, pinned memories live in the stable system prefix so
+        # provider prompt caches stay hot even on turns with no dynamic triggers.
+        if eff_inj_mode == "cache_safe":
+            matched_ids = {ls.lesson_id for ls in matched}
+            pinned_extras = [ls for ls in non_skill_lessons if ls.pinned and ls.lesson_id not in matched_ids]
+            if pinned_extras:
+                pinned_extras.sort(key=lambda ls: ls.lesson_id)
+                matched = pinned_extras + list(matched)
 
         active_behaviors: list[StoredLesson] = []
         active_facts: list[StoredLesson] = []
@@ -407,21 +643,44 @@ class SinterOpenAIProxy:
             else:
                 active_behaviors.append(ls)
 
-        blocks: list[str] = []
+        pinned_blocks: list[str] = []
+        dynamic_blocks: list[str] = []
         fired_ids: list[str] = []
 
+        # Partition skills into pinned (stable prefix) vs dynamic (tail) when cache_safe
+        skill_by_id = {ls.lesson_id: ls for ls in skill_lessons}
         if skill_res is not None and skill_res.injected_text:
-            blocks.append(skill_res.injected_text)
             fired_ids.extend(skill_res.full_skill_ids)
+            all_skills_pinned = (
+                bool(skill_res.full_skill_ids)
+                and not skill_res.maybe_skill_ids
+                and all(skill_by_id.get(sid) and skill_by_id[sid].pinned for sid in skill_res.full_skill_ids)
+            )
+            if eff_inj_mode == "cache_safe" and all_skills_pinned:
+                pinned_blocks.append(skill_res.injected_text)
+            else:
+                dynamic_blocks.append(skill_res.injected_text)
 
         if active_facts:
-            lines = ["[Verified Memory]"]
+            pinned_facts = [ls for ls in active_facts if ls.pinned]
+            dyn_facts = [ls for ls in active_facts if not ls.pinned]
             for ls in active_facts:
-                lines.append(f"- {ls.rule}")
                 fired_ids.append(ls.lesson_id)
-            blocks.append("\n".join(lines))
+            if eff_inj_mode == "cache_safe":
+                if pinned_facts:
+                    pinned_facts.sort(key=lambda ls: ls.lesson_id)
+                    pinned_blocks.append("[Verified Memory]\n" + "\n".join(f"- {ls.rule}" for ls in pinned_facts))
+                if dyn_facts:
+                    dynamic_blocks.append("[Verified Memory]\n" + "\n".join(f"- {ls.rule}" for ls in dyn_facts))
+            else:
+                lines = ["[Verified Memory]"]
+                for ls in active_facts:
+                    lines.append(f"- {ls.rule}")
+                dynamic_blocks.append("\n".join(lines))
 
         behavior_header_ids: list[str] = []
+        allow_vllm_xargs = self.config.enable_vllm_attn_memory and (not is_anthropic) and (not is_responses)
+        allow_text_behaviors = self.config.fallback_prompt_inject or is_anthropic or is_responses
         if active_behaviors:
             artifact_ids: list[str] = []
             gains: list[float] = []
@@ -429,7 +688,7 @@ class SinterOpenAIProxy:
             for ls in active_behaviors:
                 ref = (
                     self._lookup_artifact_ref(ls.lesson_id, req_model or self.config.model_id, store=eff_store)
-                    if self.config.enable_vllm_attn_memory
+                    if allow_vllm_xargs
                     else None
                 )
                 if ref is not None:
@@ -437,7 +696,7 @@ class SinterOpenAIProxy:
                     gains.append(float(ls.metadata.get("gain_active", self.config.default_behavior_gain)))
                     behavior_header_ids.append(ls.lesson_id)
                     fired_ids.append(ls.lesson_id)
-                elif self.config.fallback_prompt_inject:
+                elif allow_text_behaviors:
                     fallback_rules.append(ls)
                     behavior_header_ids.append(ls.lesson_id)
                     fired_ids.append(ls.lesson_id)
@@ -456,24 +715,47 @@ class SinterOpenAIProxy:
                 out_payload["vllm_xargs"] = xargs
 
             if fallback_rules:
-                lines = ["[Standing Rules]"]
-                for ls in fallback_rules:
-                    lines.append(f"- {ls.rule}")
-                blocks.append("\n".join(lines))
+                if eff_inj_mode == "cache_safe":
+                    pinned_rules = [ls for ls in fallback_rules if ls.pinned]
+                    dyn_rules = [ls for ls in fallback_rules if not ls.pinned]
+                    if pinned_rules:
+                        pinned_rules.sort(key=lambda ls: ls.lesson_id)
+                        pinned_blocks.append("[Standing Rules]\n" + "\n".join(f"- {ls.rule}" for ls in pinned_rules))
+                    if dyn_rules:
+                        dynamic_blocks.append("[Standing Rules]\n" + "\n".join(f"- {ls.rule}" for ls in dyn_rules))
+                else:
+                    lines = ["[Standing Rules]"]
+                    for ls in fallback_rules:
+                        lines.append(f"- {ls.rule}")
+                    dynamic_blocks.append("\n".join(lines))
 
-        if blocks:
-            _inject_context_block(out_payload, "\n\n".join(blocks))
+        if eff_inj_mode == "cache_safe":
+            if pinned_blocks:
+                _inject_context_block(out_payload, "\n\n".join(pinned_blocks), is_anthropic=is_anthropic, is_responses=is_responses)
+            if dynamic_blocks:
+                _inject_tail_user_block(out_payload, "\n\n".join(dynamic_blocks), is_responses=is_responses)
+        else:
+            all_blocks = pinned_blocks + dynamic_blocks
+            if all_blocks:
+                _inject_context_block(out_payload, "\n\n".join(all_blocks), is_anthropic=is_anthropic, is_responses=is_responses)
 
         if fired_ids:
             with eff_lock:
                 eff_lifecycle.record_fire(fired_ids, project_id=project_id)
 
-        if self.config.enable_auto_mint and user_session is None:
+        if self.config.enable_auto_mint and user_session is None and not is_anthropic:
             self._schedule_auto_mint(user_text, project_id, req_model)
 
+        router_label = (
+            f"semantic:{self.semantic_router.embedder.name}"
+            if self.semantic_router is not None
+            else self.router_mode
+        )
         diag_headers = {
             "X-Sinter-Project": project_id,
             "X-Sinter-Model": req_model,
+            "X-Sinter-Router": router_label,
+            "X-Sinter-Injection-Mode": eff_inj_mode,
             "X-Sinter-Active-Behaviors": ",".join(behavior_header_ids),
             "X-Sinter-Active-Facts": ",".join(ls.lesson_id for ls in active_facts),
             "X-Sinter-Active-Skills": ("" if skill_res is None else ",".join(skill_res.full_skill_ids)),
@@ -484,6 +766,12 @@ class SinterOpenAIProxy:
         return out_payload, diag_headers
 
     def health_dict(self) -> dict[str, Any]:
+        common = {
+            "router_mode": self.router_mode,
+            "injection_mode": self.injection_mode,
+            "hosted_mode": bool(self.config.hosted_mode),
+            "embedder": (self.semantic_router.embedder.name if self.semantic_router is not None else ""),
+        }
         if self.multi_user and self.vault_manager is not None:
             return {
                 "ok": True,
@@ -493,6 +781,7 @@ class SinterOpenAIProxy:
                 "vault_dir": str(self.vault_manager.vault_dir),
                 "default_project": self.config.default_project,
                 "users": len(self.vault_manager.list_users()),
+                **common,
             }
         with self._lock:
             active_n = len(self.store.list_lessons(status="active")) if self.store is not None else 0
@@ -504,6 +793,7 @@ class SinterOpenAIProxy:
             "db": self.config.db_path,
             "default_project": self.config.default_project,
             "active_lessons": active_n,
+            **common,
         }
 
 
@@ -525,13 +815,43 @@ def _make_handler(proxy: SinterOpenAIProxy) -> type[BaseHTTPRequestHandler]:
             self.end_headers()
             self.wfile.write(body)
 
-        def _forward_headers(self) -> dict[str, str]:
-            hdrs = {"Content-Type": "application/json"}
+        def _forward_headers(self, *, is_anthropic: bool = False) -> dict[str, str]:
+            _DROP = frozenset({
+                "host", "content-length", "connection", "keep-alive", "proxy-connection",
+                "transfer-encoding", "accept-encoding", "te", "trailer", "upgrade",
+                "authorization", "x-api-key", "content-type",
+            })
+            hdrs: dict[str, str] = {}
+            for k, v in self.headers.items():
+                lk = k.lower()
+                if lk in _DROP or lk.startswith("x-sinter-"):
+                    continue
+                hdrs[k] = v
+            hdrs["Content-Type"] = "application/json"
+            if not any(k.lower() == "user-agent" for k in hdrs):
+                hdrs["User-Agent"] = "sinter-proxy/0.4.0"
+
+            used_x_sinter_tok = bool(self.headers.get("X-Sinter-Token"))
+            if is_anthropic:
+                x_api_key = self.headers.get("x-api-key")
+                if proxy.config.api_key:
+                    hdrs["x-api-key"] = proxy.config.api_key
+                elif x_api_key:
+                    hdrs["x-api-key"] = x_api_key
+                if not any(k.lower() == "anthropic-version" for k in hdrs):
+                    hdrs["anthropic-version"] = "2023-06-01"
+                auth = self.headers.get("Authorization")
+                if auth and (not proxy.config.api_key) and (not proxy.multi_user or used_x_sinter_tok):
+                    hdrs["Authorization"] = auth
+                return hdrs
+
             auth = self.headers.get("Authorization")
-            if auth:
-                hdrs["Authorization"] = auth
-            elif proxy.config.api_key:
+            if proxy.config.api_key:
                 hdrs["Authorization"] = f"Bearer {proxy.config.api_key}"
+            elif proxy.multi_user and not used_x_sinter_tok:
+                pass
+            elif auth:
+                hdrs["Authorization"] = auth
             return hdrs
 
         def do_GET(self) -> None:
@@ -574,9 +894,11 @@ def _make_handler(proxy: SinterOpenAIProxy) -> type[BaseHTTPRequestHandler]:
 
         def do_POST(self) -> None:
             route = self.path.split("?", 1)[0]
-            if route not in ("/v1/chat/completions", "/v1/completions"):
+            if route not in ("/v1/chat/completions", "/v1/completions", "/v1/messages", "/v1/responses"):
                 self._send_json(404, {"error": "not_found"})
                 return
+            is_anthropic = (route == "/v1/messages")
+            api_fmt = "anthropic" if is_anthropic else ("responses" if route == "/v1/responses" else "openai")
             try:
                 length = int(self.headers.get("Content-Length", "0"))
                 raw_in = self.rfile.read(length) if length > 0 else b"{}"
@@ -596,13 +918,18 @@ def _make_handler(proxy: SinterOpenAIProxy) -> type[BaseHTTPRequestHandler]:
                     self._send_json(401, {"error": "unauthorized"})
                     return
 
-            out_payload, diag_headers = proxy.prepare_request(payload, self.headers, user_session=user_session)
+            out_payload, diag_headers = proxy.prepare_request(
+                payload,
+                self.headers,
+                user_session=user_session,
+                api_format=api_fmt,
+            )
             is_stream = bool(out_payload.get("stream", False))
             url = proxy.upstream_base + self.path
             req = urllib.request.Request(
                 url,
                 data=json.dumps(out_payload).encode("utf-8"),
-                headers=self._forward_headers(),
+                headers=self._forward_headers(is_anthropic=is_anthropic),
                 method="POST",
             )
             try:
@@ -659,9 +986,10 @@ def create_proxy_server(
     host: str = "127.0.0.1",
     port: int = 8770,
     router_fn: Callable[[str, Sequence[StoredLesson]], list[StoredLesson]] | None = None,
+    semantic_router: SemanticSidecarRouter | None = None,
 ) -> tuple[ThreadingHTTPServer, SinterOpenAIProxy]:
     """Create a ``ThreadingHTTPServer`` + ``SinterOpenAIProxy`` pair."""
-    proxy = SinterOpenAIProxy(config, router_fn=router_fn)
+    proxy = SinterOpenAIProxy(config, router_fn=router_fn, semantic_router=semantic_router)
     server = ThreadingHTTPServer((host, int(port)), _make_handler(proxy))
     return server, proxy
 
@@ -669,15 +997,21 @@ def create_proxy_server(
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="sinter-proxy",
-        description="Drop-in OpenAI-compatible proxy backed by Sinter SQLiteLessonStore.",
+        description="Drop-in OpenAI & Anthropic proxy backed by Sinter SQLiteLessonStore.",
     )
-    p.add_argument("--upstream", required=True, help="Upstream OpenAI-compatible base URL (e.g. http://127.0.0.1:8000)")
+    p.add_argument("--upstream", required=True, help="Upstream OpenAI or Anthropic base URL (e.g. http://127.0.0.1:8000 or https://api.anthropic.com)")
     p.add_argument("--db", default="sinter.db", help="Path to SQLiteLessonStore database (WAL mode)")
     p.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
     p.add_argument("--port", type=int, default=8770, help="Bind port (default: 8770)")
     p.add_argument("--default-project", default="global", help="Default project scope when X-Sinter-Project is absent")
     p.add_argument("--layer-id", type=int, default=19, help="Target attention layer ID for vllm_xargs.attn_memory")
     p.add_argument("--model-id", default="", help="Default model_id for CompiledArtifactRef lookup")
+    p.add_argument("--hosted", action="store_true", help="Hosted API preset: cache-safe tail injection, local CPU semantic router, text behaviors, no vllm_xargs")
+    p.add_argument("--router", choices=("keyword", "semantic"), default="keyword", help="Routing engine: keyword (default) or semantic (local CPU embedder)")
+    p.add_argument("--embed-model", default="", help="Local path or HuggingFace ID for semantic router (default: cached all-MiniLM-L6-v2 with hash fallback)")
+    p.add_argument("--embed-local-only", action="store_true", help="Never contact HuggingFace Hub when loading the semantic embedder")
+    p.add_argument("--injection-mode", choices=("system", "cache_safe"), default="system", help="system (legacy) or cache_safe (pinned->system prefix, dynamic->latest user turn)")
+    p.add_argument("--upstream-api-key-env", default="", help="Environment variable holding upstream API key (e.g. ANTHROPIC_API_KEY or OPENAI_API_KEY)")
     p.add_argument("--no-vllm-xargs", action="store_true", help="Disable vllm_xargs.attn_memory injection")
     p.add_argument("--fallback-prompt-inject", action="store_true", help="Inject [Standing Rules] when no compiled artifact ref exists")
     p.add_argument("--enable-auto-mint", action="store_true", help="Enable background Stage-2 self-distill auto-mint")
@@ -707,11 +1041,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         vault_dir=args.vault_dir,
         require_auth=bool(args.require_auth),
         idle_timeout_s=float(args.idle_timeout_s),
+        injection_mode=args.injection_mode,
+        router_mode=args.router,
+        embed_model=args.embed_model,
+        embed_local_only=bool(args.embed_local_only),
+        hosted_mode=bool(args.hosted),
+        upstream_api_key_env=args.upstream_api_key_env,
     )
     server, proxy = create_proxy_server(cfg, host=args.host, port=args.port)
     print(
         f"sinter-proxy listening on http://{args.host}:{server.server_port} "
-        f"-> upstream={cfg.upstream_url} db={cfg.db_path} project={cfg.default_project}",
+        f"-> upstream={cfg.upstream_url} db={cfg.db_path} project={cfg.default_project} "
+        f"router={proxy.router_mode} injection={proxy.injection_mode}",
         flush=True,
     )
     try:

@@ -2,6 +2,31 @@
 
 All notable changes to **Sinter (`sinter-memory`)** are documented in this file.
 
+## v0.4.0 — Unified Gateway, Thin MCP Server & Hosted-Model Support
+
+### Unified Gateway & `sinter` CLI (`gateway.py`, `cli.py`)
+- Added **`SinterGateway`** (`sinter serve --config sinter.toml`): runs the embedded **Windows 98 UI** (`/` & `/api/*`), aggregated `/v1/models`, and multi-backend OpenAI (`/v1/chat/completions`, `/v1/completions`, `/v1/responses`), Anthropic (`/v1/messages`), and Google Gemini passthrough on **one single port** backed by one shared `sinter.db` or encrypted `--vault-dir`.
+- Added **automatic per-backend capability negotiation** (plus per-backend `default_headers`, transparent vendor header forwarding, and automatic skip for internal harness title-generator calls): local backends with compiled artifacts seamlessly inject `vllm_xargs.attn_memory` (`0` extra tokens), while uncompiled local servers and hosted APIs automatically use the local CPU semantic gate + cache-safe tail injection.
+- Added **header-free URL path routing** (`/p/<project>/v1/...` and `/b/<backend>/v1/...`), **`sinter env`** (`sh`/`fish`/`powershell` exports for any CLI/SDK), and **`sinter wrap <cmd>`** (auto-scopes CLI harnesses to the current git repo with zero config edits).
+- Added guided **`sinter setup`** with explicit `"Allow Sinter to ...?"` opt-in prompts, automatic `.bak` backups, and **Transparent mode** auto-detectors for **OpenCode**, **Claude Code** (`~/.claude/settings.json`), **Codex CLI** (`~/.codex/config.toml`), and **Continue** (`~/.continue/config.json`) — zero duplicate model entries — alongside `sinter init`, `sinter serve`, `sinter mcp`, and `sinter connect`.
+
+### Thin Stdio MCP Server (`mcp_server.py`, `sinter-mcp`)
+- Added zero-dependency JSON-RPC 2.0 stdio **`SinterMCPServer`** (`sinter-mcp` / `sinter mcp`) for OAuth-locked harnesses that cannot override model `baseURL` (Claude Desktop, Antigravity, etc.), exposing `sinter_recall`, `sinter_remember`, `sinter_tune`, `sinter_forget`, and `sinter_list` over the exact same `sinter.db` / encrypted vault and CPU semantic gate, plus **`--write-only`** mode when paired with the transparent Gateway so models never double-recall.
+- Added `tests/test_gateway_and_mcp.py` verifying `sinter.toml`, unified multi-backend auto-negotiation, OpenAI `/v1/responses` + title-skip, header-free URL routing, shared encrypted vaults, explicit-consent `sinter setup`, and JSON-RPC stdio MCP (full & `--write-only`) end-to-end.
+
+### Model-Agnostic Local CPU Semantic Sidecar Router (`universal_attn_memory/semantic_router.py`)
+- Added **`SemanticSidecarRouter`** with pluggable `TextEmbedder` backends:
+  - **`HuggingFaceCPUEmbedder`**: runs tiny local CPU embedding models (e.g. `sentence-transformers/all-MiniLM-L6-v2`, ~5–12 ms/turn, LRU-cached, zero `sentence-transformers` package required).
+  - **`HashNgramEmbedder`**: zero-ML pure-NumPy deterministic fallback (`<0.2 ms/turn`) when no embedding weights are installed.
+  - **`CallableEmbedder`**: wraps any custom embedder (Ollama, ONNX Runtime, etc.).
+- Preserves Sinter's core gating invariants without needing LLM weights: **Variant B sibling-free compilation (`0.0` drift)**, contrastive near-miss suppression, hybrid exact-identifier lexical boost (`STM32H743`, IDs, `/aliases`), two-way user self-tuning (`custom_threshold`), and **Schmitt-trigger multi-turn skill hysteresis**.
+
+### Cache-Safe Tail Injection & Anthropic `/v1/messages` Proxy (`universal_attn_memory/proxy.py`)
+- Added **`--hosted`** preset plus `--router {keyword,semantic}`, `--embed-model`, `--embed-local-only`, `--injection-mode {system,cache_safe}`, and `--upstream-api-key-env` to `sinter-proxy`.
+- Added **`cache_safe` injection mode**: keeps **Pinned** memories in the stable sorted system prefix and appends dynamic per-turn memories/skills as `<sinter_memory>...</sinter_memory>` on the latest user turn (preserving both plain strings and multimodal content block arrays) so Anthropic/OpenAI/Gemini prefix prompt caches stay **100% cache-hot** and idle turns add **0 tokens**.
+- Added native **Anthropic `/v1/messages`** proxying (JSON + SSE streaming, `x-api-key` / `anthropic-version` / `anthropic-beta` header forwarding, `cache_control` system block preservation, and `X-Sinter-Token` precedence in multi-user vault mode so vault tokens never leak to third-party APIs).
+- Added `tests/test_semantic_router.py` covering sibling-free isolation, self-tuning, hysteresis, cache-safe OpenAI + Anthropic JSON/SSE proxying, multi-user vault no-leak, and live CPU `all-MiniLM-L6-v2` paraphrase verification.
+
 ## v0.3.0 — Multi-User Per-User Encrypted Vaults
 
 ### Encrypted Per-User Vaults & Isolation (`universal_attn_memory/vault.py`, `vault_cli.py`)

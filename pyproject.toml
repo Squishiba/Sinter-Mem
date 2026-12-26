@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sinter-memory"
-version = "0.3.0"
+version = "0.4.0"
 description = "Zero-dreaming, serving-agnostic tri-mode attention memory & skills for LLMs (PyTorch/HF, vLLM/SGLang, and C99/llama.cpp)."
 readme = "README.md"
 license = { text = "Apache-2.0" }
@@ -35,6 +35,8 @@ crypto = ["cryptography>=41.0"]
 dev = ["pytest>=8.0"]
 
 [project.scripts]
+sinter = "universal_attn_memory.cli:main"
+sinter-mcp = "universal_attn_memory.mcp_server:main"
 sinter-mint = "universal_attn_memory.mint_cli:main"
 sinter-ui = "universal_attn_memory.ui_cli:main"
 sinter-proxy = "universal_attn_memory.proxy:main"
