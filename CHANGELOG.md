@@ -2,6 +2,12 @@
 
 All notable changes to **Sinter (`sinter-memory`)** are documented in this file.
 
+## v0.4.2 — Strict Gating for Pinned Memories & Quiet Multi-Step Tool Loops
+
+### Bug Fixes (`semantic_router.py`, `proxy.py`)
+- **Fixed `pinned=True` over-firing:** Pinning a memory now strictly protects it from retention fade, pruning, and auto-quarantine without forcing it into unrelated prompts (keeping idle turns at `0` extra tokens and preventing Thinking notice spam). True unconditional system-prefix rules remain available via explicit `metadata={"always_on": True}` (tracked separately in `X-Sinter-Always-On`).
+- **Quiet multi-step agent tool loops:** Automatically skips dynamic re-gating and Thinking notices on mid-loop tool-result continuations (`role="tool"`, Anthropic `tool_result`-only turns, OpenAI Responses `function_call_output`), emitting `X-Sinter-Skipped: tool_continuation`.
+
 ## v0.4.1 — Collapsible Thinking Notices, Live Activity Feed & `sinter watch`
 
 ### Live In-Chat Visibility (`gateway.py`, `proxy.py`)

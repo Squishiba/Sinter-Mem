@@ -279,6 +279,15 @@ def test_hosted_proxy_cache_safe_openai_and_anthropic() -> None:
                 project_id="global",
                 pinned=True,
                 applicable=["formatting style"],
+                metadata={"always_on": True},
+            ))
+            db.put(StoredLesson(
+                lesson_id="PIN-FACT-GATED",
+                rule="The user's cat is named Tracer.",
+                memory_type="exact_fact",
+                project_id="global",
+                pinned=True,  # pinned = never fades, STILL GATED on unrelated turns!
+                applicable=["cat named Tracer"],
             ))
             db.put(StoredLesson(
                 lesson_id="DYN-FACT",
@@ -325,11 +334,14 @@ def test_hosted_proxy_cache_safe_openai_and_anthropic() -> None:
             st, hdrs1, _ = _post_json(px_url + "/v1/chat/completions", {"model": "gpt-5", "messages": turn1_msgs})
             assert st == 200
             assert hdrs1["X-Sinter-Injection-Mode"] == "cache_safe"
-            assert hdrs1["X-Sinter-Active-Behaviors"] == "PIN-STYLE"
+            assert hdrs1["X-Sinter-Always-On"] == "PIN-STYLE"
+            assert hdrs1["X-Sinter-Active-Behaviors"] == ""
             assert hdrs1["X-Sinter-Active-Facts"] == ""
             p1 = captured[-1]["payload"]
             assert "vllm_xargs" not in p1
             assert "Never use emojis" in p1["messages"][0]["content"]
+            # Plain pinned fact (PIN-FACT-GATED) must NOT bleed into unrelated France prompt!
+            assert "Tracer" not in json.dumps(p1["messages"])
             # Idle user turn untouched (no <sinter_memory> appended!)
             assert p1["messages"][1]["content"] == "What is the capital of France?"
             sys_prefix_turn1 = p1["messages"][0]["content"]

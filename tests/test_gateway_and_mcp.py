@@ -213,6 +213,7 @@ def test_unified_gateway_end_to_end() -> None:
                 project_id="global",
                 pinned=True,
                 applicable=["formatting"],
+                metadata={"always_on": True},
             ))
             db.put(StoredLesson(
                 lesson_id="BASH-RULE",
@@ -555,7 +556,7 @@ def test_responses_api_title_skip_write_only_mcp_and_setup_consent() -> None:
                 memory_type="exact_fact",
                 project_id="global",
                 pinned=True,
-                applicable=["cats"],
+                applicable=["cats named Tracer Susie"],
             ))
 
         cfg = GatewayConfig(
@@ -594,9 +595,38 @@ def test_responses_api_title_skip_write_only_mcp_and_setup_consent() -> None:
             assert st == 200 and hdrs["X-Sinter-Active-Facts"] == "PIN-CAT"
             assert cap_oai[-1]["path"] == "/v1/responses"
             assert cap_oai[-1]["headers"].get("x-opencode-session") == "ses_default"
-            assert "Tracer and Susie" in cap_oai[-1]["payload"]["input"][0]["content"]
+            assert "Tracer and Susie" in cap_oai[-1]["payload"]["input"][1]["content"]
             fires_after_real = gw.proxy.store.get("PIN-CAT").fire_count
             assert fires_after_real == 1
+
+            # 1b. Unrelated prompt -> pinned=True fact does NOT fire (0 extra tokens!)
+            st, hdrs_unrel, _ = _http_post(
+                gw_url + "/v1/responses",
+                {
+                    "model": "gpt-5.6",
+                    "input": [
+                        {"role": "developer", "content": "You are a coding assistant."},
+                        {"role": "user", "content": "Explain photosynthesis briefly."},
+                    ],
+                },
+            )
+            assert st == 200 and hdrs_unrel["X-Sinter-Active-Facts"] == ""
+            assert "Tracer and Susie" not in json.dumps(cap_oai[-1]["payload"])
+            assert gw.proxy.store.get("PIN-CAT").fire_count == fires_after_real
+
+            # 1c. Mid-loop tool continuation -> skipped cleanly (zero re-gating / Thinking spam!)
+            st, hdrs_tool, _ = _http_post(
+                gw_url + "/v1/responses",
+                {
+                    "model": "gpt-5.6",
+                    "input": [
+                        {"role": "user", "content": "What are my cats named?"},
+                        {"type": "function_call_output", "call_id": "c1", "output": "ok"},
+                    ],
+                },
+            )
+            assert st == 200 and hdrs_tool.get("X-Sinter-Skipped") == "tool_continuation"
+            assert gw.proxy.store.get("PIN-CAT").fire_count == fires_after_real
 
             # 2. Internal title-generator call is skipped cleanly (0 injection, fire_count unchanged!)
             st, hdrs_skip, _ = _http_post(
@@ -774,13 +804,28 @@ def test_thinking_and_footer_notices_history_strip_and_activity_feed() -> None:
             assert st == 200
             assert "reasoning_content" in sse and "[Sinter] used CAT-FACT" in sse and "oai-stream" in sse
 
-            # 3. Idle turn in "thinking" mode -> ZERO notice injected!
+            # 3. Idle turn in "thinking" mode -> ZERO notice injected (even for pinned memories)!
             st, _, raw_idle = _http_post(
                 gw_url + "/v1/chat/completions",
                 {"model": "mimo-v2.6-flash", "messages": [{"role": "user", "content": "Explain photosynthesis briefly."}]},
             )
             j_idle = json.loads(raw_idle)
             assert st == 200 and not j_idle["choices"][0]["message"].get("reasoning_content")
+
+            # 3b. OpenAI mid-loop tool-result message -> skipped cleanly, ZERO Thinking notice!
+            st, hdrs_tc, raw_tc = _http_post(
+                gw_url + "/v1/chat/completions",
+                {
+                    "model": "mimo-v2.6-flash",
+                    "messages": [
+                        {"role": "user", "content": "What are my cats named?"},
+                        {"role": "assistant", "content": None, "tool_calls": [{"id": "t1", "type": "function", "function": {"name": "ls", "arguments": "{}"}}]},
+                        {"role": "tool", "tool_call_id": "t1", "content": "README.md"},
+                    ],
+                },
+            )
+            assert st == 200 and hdrs_tc.get("X-Sinter-Skipped") == "tool_continuation"
+            assert not json.loads(raw_tc)["choices"][0]["message"].get("reasoning_content")
 
             # 4. Anthropic JSON + SSE -> safe inline footer (never unsigned thinking block!)
             st, _, raw_a = _http_post(

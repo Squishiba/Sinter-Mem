@@ -602,7 +602,8 @@ class SemanticSidecarRouter:
         dynamic_hits: list[tuple[float, StoredLesson]] = []
 
         for ls, entry in zip(candidates, entries):
-            if include_pinned and ls.pinned:
+            is_always_on = bool((ls.metadata or {}).get("always_on", False))
+            if include_pinned and is_always_on:
                 scores[ls.lesson_id] = SemanticRouteScore(
                     lesson_id=ls.lesson_id,
                     score=1.0,
@@ -734,8 +735,9 @@ class SemanticSidecarRouter:
         for sid, se in skill_map.items():
             tau_h = se.tau_high if se.tau_high is not None else default_tau_high
             tau_m = se.tau_maybe if se.tau_maybe is not None else min(default_tau_maybe, max(0.10, tau_h - 0.14))
+            is_always_on = bool((se.metadata or {}).get("always_on", False))
 
-            if sid in explicit_hits or se.pinned:
+            if sid in explicit_hits or is_always_on:
                 probs[sid] = 1.0
                 full_candidates.append((1.0, sid))
                 continue

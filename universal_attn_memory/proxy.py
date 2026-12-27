@@ -190,6 +190,33 @@ def _extract_latest_user_text(payload: dict[str, Any]) -> str:
     return ""
 
 
+def _is_tool_continuation_turn(payload: dict[str, Any]) -> bool:
+    """Return True when the latest turn is a tool-result continuation rather than a fresh user prompt."""
+    messages = payload.get("messages")
+    if isinstance(messages, list) and messages:
+        last = messages[-1]
+        if isinstance(last, dict):
+            role = str(last.get("role", "")).lower()
+            if role == "tool":
+                return True
+            if role == "user":
+                content = last.get("content")
+                if isinstance(content, list) and content:
+                    has_tool_res = any(isinstance(b, dict) and b.get("type") == "tool_result" for b in content)
+                    has_user_text = any(
+                        isinstance(b, dict) and b.get("type") in ("text", "input_text") and str(b.get("text", "")).strip()
+                        for b in content
+                    )
+                    if has_tool_res and not has_user_text:
+                        return True
+    inp = payload.get("input")
+    if isinstance(inp, list) and inp:
+        last = inp[-1]
+        if isinstance(last, dict) and str(last.get("type", "")).lower() in ("function_call_output", "tool_result"):
+            return True
+    return False
+
+
 def _is_internal_utility_request(payload: dict[str, Any]) -> bool:
     """Skip memory injection/accounting on harness background utility calls (e.g. title generation)."""
     sys_texts: list[str] = []
@@ -551,6 +578,7 @@ class SinterOpenAIProxy:
                 "X-Sinter-Project": project_id,
                 "X-Sinter-Model": str(out_payload.get("model") or ""),
                 "X-Sinter-Skipped": "utility",
+                "X-Sinter-Always-On": "",
                 "X-Sinter-Active-Behaviors": "",
                 "X-Sinter-Active-Facts": "",
                 "X-Sinter-Active-Skills": "",
@@ -559,6 +587,8 @@ class SinterOpenAIProxy:
             if user_session is not None:
                 diag_skip["X-Sinter-User"] = user_session.user_id
             return out_payload, diag_skip
+
+        is_tool_cont = _is_tool_continuation_turn(out_payload)
 
         eff_store = user_session.store if user_session is not None else self.store
         eff_lifecycle = user_session.lifecycle if user_session is not None else self.lifecycle
@@ -618,9 +648,11 @@ class SinterOpenAIProxy:
                     scoped_lessons = raw_scoped
             skill_lessons = [ls for ls in scoped_lessons if ls.memory_type == "skill"]
             non_skill_lessons = [ls for ls in scoped_lessons if ls.memory_type != "skill"]
-            matched = self.router_fn(user_text, non_skill_lessons) if user_text else []
+            matched = [] if is_tool_cont else (self.router_fn(user_text, non_skill_lessons) if user_text else [])
 
-            if self.semantic_router is not None and skill_lessons and user_text:
+            if is_tool_cont:
+                skill_res = None
+            elif self.semantic_router is not None and skill_lessons and user_text:
                 skill_session_key = f"{user_session.user_id}:{session_id}" if user_session is not None else session_id
                 skill_res = self.semantic_router.route_skills(
                     user_text,
@@ -663,18 +695,25 @@ class SinterOpenAIProxy:
                     else None
                 )
 
-        # In cache_safe mode, pinned memories live in the stable system prefix so
-        # provider prompt caches stay hot even on turns with no dynamic triggers.
+        # In cache_safe mode, ONLY explicitly always_on memories live in the stable
+        # system prefix. Plain pinned=True protects a memory from fading/pruning
+        # while keeping it strictly gated (0 extra tokens on unrelated turns!).
+        def _is_always_on(ls: StoredLesson) -> bool:
+            return bool((ls.metadata or {}).get("always_on", False))
+
+        always_on_ids: list[str] = []
         if eff_inj_mode == "cache_safe":
             matched_ids = {ls.lesson_id for ls in matched}
-            pinned_extras = [ls for ls in non_skill_lessons if ls.pinned and ls.lesson_id not in matched_ids]
-            if pinned_extras:
-                pinned_extras.sort(key=lambda ls: ls.lesson_id)
-                matched = pinned_extras + list(matched)
+            always_on_extras = [ls for ls in non_skill_lessons if _is_always_on(ls) and ls.lesson_id not in matched_ids]
+            if always_on_extras:
+                always_on_extras.sort(key=lambda ls: ls.lesson_id)
+                matched = always_on_extras + list(matched)
 
         active_behaviors: list[StoredLesson] = []
         active_facts: list[StoredLesson] = []
         for ls in matched:
+            if _is_always_on(ls):
+                always_on_ids.append(ls.lesson_id)
             if ls.memory_type == "exact_fact":
                 active_facts.append(ls)
             else:
@@ -684,29 +723,29 @@ class SinterOpenAIProxy:
         dynamic_blocks: list[str] = []
         fired_ids: list[str] = []
 
-        # Partition skills into pinned (stable prefix) vs dynamic (tail) when cache_safe
+        # Partition skills into always_on (stable prefix) vs dynamic (tail) when cache_safe
         skill_by_id = {ls.lesson_id: ls for ls in skill_lessons}
         if skill_res is not None and skill_res.injected_text:
             fired_ids.extend(skill_res.full_skill_ids)
-            all_skills_pinned = (
+            all_skills_always = (
                 bool(skill_res.full_skill_ids)
                 and not skill_res.maybe_skill_ids
-                and all(skill_by_id.get(sid) and skill_by_id[sid].pinned for sid in skill_res.full_skill_ids)
+                and all(skill_by_id.get(sid) and _is_always_on(skill_by_id[sid]) for sid in skill_res.full_skill_ids)
             )
-            if eff_inj_mode == "cache_safe" and all_skills_pinned:
+            if eff_inj_mode == "cache_safe" and all_skills_always:
                 pinned_blocks.append(skill_res.injected_text)
             else:
                 dynamic_blocks.append(skill_res.injected_text)
 
         if active_facts:
-            pinned_facts = [ls for ls in active_facts if ls.pinned]
-            dyn_facts = [ls for ls in active_facts if not ls.pinned]
-            for ls in active_facts:
+            ao_facts = [ls for ls in active_facts if _is_always_on(ls)]
+            dyn_facts = [ls for ls in active_facts if not _is_always_on(ls)]
+            for ls in dyn_facts:
                 fired_ids.append(ls.lesson_id)
             if eff_inj_mode == "cache_safe":
-                if pinned_facts:
-                    pinned_facts.sort(key=lambda ls: ls.lesson_id)
-                    pinned_blocks.append("[Verified Memory]\n" + "\n".join(f"- {ls.rule}" for ls in pinned_facts))
+                if ao_facts:
+                    ao_facts.sort(key=lambda ls: ls.lesson_id)
+                    pinned_blocks.append("[Verified Memory]\n" + "\n".join(f"- {ls.rule}" for ls in ao_facts))
                 if dyn_facts:
                     dynamic_blocks.append("[Verified Memory]\n" + "\n".join(f"- {ls.rule}" for ls in dyn_facts))
             else:
@@ -731,12 +770,14 @@ class SinterOpenAIProxy:
                 if ref is not None:
                     artifact_ids.append(ref.sha256 or ls.lesson_id)
                     gains.append(float(ls.metadata.get("gain_active", self.config.default_behavior_gain)))
-                    behavior_header_ids.append(ls.lesson_id)
-                    fired_ids.append(ls.lesson_id)
+                    if not _is_always_on(ls):
+                        behavior_header_ids.append(ls.lesson_id)
+                        fired_ids.append(ls.lesson_id)
                 elif allow_text_behaviors:
                     fallback_rules.append(ls)
-                    behavior_header_ids.append(ls.lesson_id)
-                    fired_ids.append(ls.lesson_id)
+                    if not _is_always_on(ls):
+                        behavior_header_ids.append(ls.lesson_id)
+                        fired_ids.append(ls.lesson_id)
 
             if artifact_ids:
                 agc_shift = -0.5 * math.log(len(artifact_ids)) if len(artifact_ids) >= 2 else 0.0
@@ -753,11 +794,11 @@ class SinterOpenAIProxy:
 
             if fallback_rules:
                 if eff_inj_mode == "cache_safe":
-                    pinned_rules = [ls for ls in fallback_rules if ls.pinned]
-                    dyn_rules = [ls for ls in fallback_rules if not ls.pinned]
-                    if pinned_rules:
-                        pinned_rules.sort(key=lambda ls: ls.lesson_id)
-                        pinned_blocks.append("[Standing Rules]\n" + "\n".join(f"- {ls.rule}" for ls in pinned_rules))
+                    ao_rules = [ls for ls in fallback_rules if _is_always_on(ls)]
+                    dyn_rules = [ls for ls in fallback_rules if not _is_always_on(ls)]
+                    if ao_rules:
+                        ao_rules.sort(key=lambda ls: ls.lesson_id)
+                        pinned_blocks.append("[Standing Rules]\n" + "\n".join(f"- {ls.rule}" for ls in ao_rules))
                     if dyn_rules:
                         dynamic_blocks.append("[Standing Rules]\n" + "\n".join(f"- {ls.rule}" for ls in dyn_rules))
                 else:
@@ -780,7 +821,7 @@ class SinterOpenAIProxy:
             with eff_lock:
                 eff_lifecycle.record_fire(fired_ids, project_id=project_id)
 
-        if self.config.enable_auto_mint and user_session is None and not is_anthropic:
+        if self.config.enable_auto_mint and user_session is None and not is_anthropic and not is_tool_cont:
             self._schedule_auto_mint(user_text, project_id, req_model)
 
         router_label = (
@@ -788,16 +829,20 @@ class SinterOpenAIProxy:
             if self.semantic_router is not None
             else self.router_mode
         )
+        dyn_fact_ids = [ls.lesson_id for ls in active_facts if not _is_always_on(ls)]
         diag_headers = {
             "X-Sinter-Project": project_id,
             "X-Sinter-Model": req_model,
             "X-Sinter-Router": router_label,
             "X-Sinter-Injection-Mode": eff_inj_mode,
+            "X-Sinter-Always-On": ",".join(dict.fromkeys(always_on_ids)),
             "X-Sinter-Active-Behaviors": ",".join(behavior_header_ids),
-            "X-Sinter-Active-Facts": ",".join(ls.lesson_id for ls in active_facts),
+            "X-Sinter-Active-Facts": ",".join(dyn_fact_ids),
             "X-Sinter-Active-Skills": ("" if skill_res is None else ",".join(skill_res.full_skill_ids)),
             "X-Sinter-Maybe-Skills": ("" if skill_res is None else ",".join(skill_res.maybe_skill_ids)),
         }
+        if is_tool_cont:
+            diag_headers["X-Sinter-Skipped"] = "tool_continuation"
         if user_session is not None:
             diag_headers["X-Sinter-User"] = user_session.user_id
         return out_payload, diag_headers
