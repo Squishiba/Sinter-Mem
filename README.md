@@ -68,7 +68,7 @@ Instead of running separate proxies per backend, start **one** Sinter Gateway on
 
 ```bash
 # 1. Guided setup (explicitly asks permission before scanning ports or wiring OpenCode,
-#    Claude Code, Codex, or Continue; always saves .bak backups; Transparent mode = zero duplicate models!)
+#    Antigravity, Claude Code, Codex, or Continue; always saves .bak backups; zero duplicate models!)
 sinter setup
 
 # 2. Start ONE unified gateway (Win98 UI at / + OpenAI /v1 + Responses + Anthropic /v1/messages)
@@ -79,7 +79,7 @@ eval "$(sinter env)"         # routes every CLI/SDK in this shell transparently
 sinter wrap claude           # or wrap one command with auto git-repo project scoping
 
 # Or print manual copy-paste snippets for any harness:
-sinter connect opencode      # or: claude-code | codex | continue | openwebui | cursor | mcp
+sinter connect antigravity   # or: opencode | claude-code | codex | continue | openwebui | cursor | mcp
 ```
 
 - **Zero mode fissure:** Local backends with compiled Sinter KV/SSM artifacts automatically get **0-token KV/SSM injection**; uncompiled local models and hosted APIs automatically get the **local CPU semantic gate** (`all-MiniLM-L6-v2`, ~5–12 ms/turn, zero GPU) + **cache-safe tail injection** (Pinned rules in the stable system prefix, dynamic memories in `<sinter_memory>` on the latest user turn so provider prompt caches stay hot, and **0 tokens on idle turns**).

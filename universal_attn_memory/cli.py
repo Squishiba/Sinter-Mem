@@ -33,7 +33,7 @@ from .gateway import (
 )
 from .mcp_server import SinterMCPServer
 
-SUPPORTED_HARNESSES = ("opencode", "claude-code", "codex", "continue", "openwebui", "cursor", "mcp")
+SUPPORTED_HARNESSES = ("opencode", "antigravity", "claude-code", "codex", "continue", "openwebui", "cursor", "mcp")
 
 _DEFAULT_LOCAL_SCAN_PORTS: tuple[tuple[int, str], ...] = (
     (8000, "vllm-8000"),
@@ -286,18 +286,41 @@ def patch_claude_code_settings(
     settings_path: pathlib.Path,
     *,
     gateway_url: str = "http://127.0.0.1:8770",
+    mode: str = "proxy",  # "proxy" | "hook"
     dry_run: bool = False,
 ) -> tuple[dict[str, Any], pathlib.Path | None]:
-    """Safely configure Claude Code ``~/.claude/settings.json`` ``env.ANTHROPIC_BASE_URL``."""
+    """Safely configure Claude Code ``~/.claude/settings.json`` (proxy env or native UserPromptSubmit hook)."""
     raw = settings_path.read_text(encoding="utf-8") if settings_path.exists() else "{}"
     data = json.loads(_strip_jsonc_comments(raw))
     if not isinstance(data, dict):
         raise ValueError(f"{settings_path} must contain a JSON object")
-    env_block = data.setdefault("env", {})
-    if not isinstance(env_block, dict):
-        env_block = {}
-        data["env"] = env_block
-    env_block["ANTHROPIC_BASE_URL"] = gateway_url.rstrip("/")
+    base = gateway_url.rstrip("/")
+    if mode == "hook":
+        sinter_hook_bin = shutil.which("sinter-hook") or "sinter-hook"
+        hooks = data.setdefault("hooks", {})
+        if not isinstance(hooks, dict):
+            hooks = {}
+            data["hooks"] = hooks
+        ups = hooks.setdefault("UserPromptSubmit", [])
+        if not isinstance(ups, list):
+            ups = []
+            hooks["UserPromptSubmit"] = ups
+        cmd_str = f"{sinter_hook_bin} claude-code --url {base}"
+        # Replace any prior sinter-hook entry idempotently
+        ups = [
+            entry for entry in ups
+            if not (isinstance(entry, dict) and "sinter-hook" in json.dumps(entry))
+        ]
+        ups.append({
+            "hooks": [{"type": "command", "command": cmd_str, "timeout": 5}],
+        })
+        hooks["UserPromptSubmit"] = ups
+    else:
+        env_block = data.setdefault("env", {})
+        if not isinstance(env_block, dict):
+            env_block = {}
+            data["env"] = env_block
+        env_block["ANTHROPIC_BASE_URL"] = base
 
     backup_path: pathlib.Path | None = None
     if not dry_run:
@@ -307,6 +330,82 @@ def patch_claude_code_settings(
             backup_path = settings_path.with_name(f"{settings_path.name}.bak-sinter-{stamp}")
             shutil.copy2(settings_path, backup_path)
         settings_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    return data, backup_path
+
+
+def patch_antigravity_hooks(
+    hooks_path: pathlib.Path,
+    *,
+    gateway_url: str = "http://127.0.0.1:8770",
+    dry_run: bool = False,
+) -> tuple[dict[str, Any], pathlib.Path | None]:
+    """Safely add Sinter's ``PreInvocation`` hook to Antigravity ``~/.gemini/config/hooks.json``."""
+    raw = hooks_path.read_text(encoding="utf-8").strip() if hooks_path.exists() else ""
+    data = json.loads(_strip_jsonc_comments(raw)) if raw else {}
+    if not isinstance(data, dict):
+        raise ValueError(f"{hooks_path} must contain a JSON object")
+    sinter_hook_bin = shutil.which("sinter-hook") or "sinter-hook"
+    data["sinter"] = {
+        "enabled": True,
+        "PreInvocation": [
+            {
+                "type": "command",
+                "command": f"{sinter_hook_bin} antigravity --url {gateway_url.rstrip('/')}",
+                "timeout": 5,
+            }
+        ],
+    }
+
+    backup_path: pathlib.Path | None = None
+    if not dry_run:
+        hooks_path.parent.mkdir(parents=True, exist_ok=True)
+        if hooks_path.exists() and raw:
+            stamp = time.strftime("%Y%m%d-%H%M%S")
+            backup_path = hooks_path.with_name(f"{hooks_path.name}.bak-sinter-{stamp}")
+            shutil.copy2(hooks_path, backup_path)
+        hooks_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    return data, backup_path
+
+
+def patch_antigravity_mcp(
+    mcp_path: pathlib.Path,
+    *,
+    db_path: str = "sinter.db",
+    write_only: bool = True,
+    dry_run: bool = False,
+) -> tuple[dict[str, Any], pathlib.Path | None]:
+    """Safely register ``sinter-mcp`` in Antigravity ``~/.gemini/config/mcp_config.json``."""
+    raw = mcp_path.read_text(encoding="utf-8").strip() if mcp_path.exists() else ""
+    data = json.loads(_strip_jsonc_comments(raw)) if raw else {}
+    if not isinstance(data, dict):
+        raise ValueError(f"{mcp_path} must contain a JSON object")
+    servers = data.setdefault("mcpServers", {})
+    if not isinstance(servers, dict):
+        servers = {}
+        data["mcpServers"] = servers
+    sinter_mcp_bin = shutil.which("sinter-mcp") or "sinter-mcp"
+    args_list = ["--db", str(pathlib.Path(db_path).resolve()), "--embed-local-only"]
+    if write_only:
+        args_list.append("--write-only")
+    servers["sinter"] = {
+        "command": sinter_mcp_bin,
+        "args": args_list,
+        "env": {
+            "HF_HUB_OFFLINE": "1",
+            "TRANSFORMERS_OFFLINE": "1",
+            "OMP_NUM_THREADS": "2",
+            "MKL_NUM_THREADS": "2",
+        },
+    }
+
+    backup_path: pathlib.Path | None = None
+    if not dry_run:
+        mcp_path.parent.mkdir(parents=True, exist_ok=True)
+        if mcp_path.exists() and raw:
+            stamp = time.strftime("%Y%m%d-%H%M%S")
+            backup_path = mcp_path.with_name(f"{mcp_path.name}.bak-sinter-{stamp}")
+            shutil.copy2(mcp_path, backup_path)
+        mcp_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
     return data, backup_path
 
 
@@ -400,6 +499,7 @@ def run_interactive_setup(
     db_path: str = "sinter.db",
     port: int = 8770,
     opencode_config_path: pathlib.Path | None = None,
+    antigravity_config_dir: pathlib.Path | None = None,
     claude_settings_path: pathlib.Path | None = None,
     codex_config_path: pathlib.Path | None = None,
     continue_config_path: pathlib.Path | None = None,
@@ -425,6 +525,8 @@ def run_interactive_setup(
         "opencode_mode": "skipped",
         "opencode_mcp_write_only": False,
         "opencode_backup": None,
+        "antigravity_hook_updated": False,
+        "antigravity_mcp_updated": False,
         "claude_code_updated": False,
         "claude_code_backup": None,
         "codex_updated": False,
@@ -503,6 +605,30 @@ def run_interactive_setup(
         else:
             summary["opencode_mode"] = "print_only"
             print_fn("\n" + format_connect_snippet("opencode", url=gw_url))
+
+    # 2b. Antigravity (~/.gemini/config/hooks.json + mcp_config.json)
+    agy_dir = antigravity_config_dir or (pathlib.Path.home() / ".gemini" / "config")
+    if agy_dir.exists():
+        agy_hooks = agy_dir / "hooks.json"
+        agy_mcp = agy_dir / "mcp_config.json"
+        print_fn(f"\nDetected Antigravity config directory at {agy_dir}.")
+        if _ask_yes_no(
+            f"Allow Sinter to install its PreInvocation recall hook in {agy_hooks} "
+            "(seamless recall with zero tool calls, ~30ms via gateway, automatic .bak backup)?",
+            default_yes=False,
+        ):
+            _, bak = patch_antigravity_hooks(agy_hooks, gateway_url=gw_url, dry_run=dry_run)
+            summary["antigravity_hook_updated"] = True
+            if bak:
+                print_fn(f"Updated {agy_hooks} (backup: {bak}; undo with: cp {bak} {agy_hooks})")
+        if _ask_yes_no(
+            f"Allow Sinter to register write/tune MCP tools (`sinter-mcp --write-only`) in {agy_mcp}?",
+            default_yes=False,
+        ):
+            _, bak = patch_antigravity_mcp(agy_mcp, db_path=db_path, write_only=True, dry_run=dry_run)
+            summary["antigravity_mcp_updated"] = True
+            if bak:
+                print_fn(f"Updated {agy_mcp} (backup: {bak}; undo with: cp {bak} {agy_mcp})")
 
     # 3. Claude Code (~/.claude/settings.json)
     cc_path = claude_settings_path or (pathlib.Path.home() / ".claude" / "settings.json")
@@ -628,6 +754,36 @@ def format_connect_snippet(
             + json.dumps(transparent_cfg, indent=2)
             + f"\n\n# Or run `sinter setup` for guided opt-in setup with automatic backups.\n"
             + f"# Win98 Memory UI: {base}/"
+        )
+
+    if h == "antigravity":
+        proj_flag = f" --project {project}" if (project and project != "global") else ""
+        hooks_snip = {
+            "sinter": {
+                "enabled": True,
+                "PreInvocation": [
+                    {
+                        "type": "command",
+                        "command": f"sinter-hook antigravity --url {base}{proj_flag}",
+                        "timeout": 5,
+                    }
+                ],
+            }
+        }
+        mcp_snip = {
+            "mcpServers": {
+                "sinter": {
+                    "command": "sinter-mcp",
+                    "args": ["--db", str(pathlib.Path(db_path).resolve()), "--write-only"],
+                }
+            }
+        }
+        return (
+            "# 1. Seamless auto-recall (zero tool calls!) -> ~/.gemini/config/hooks.json:\n"
+            + json.dumps(hooks_snip, indent=2)
+            + "\n\n# 2. Optional write/tune tools in chat -> ~/.gemini/config/mcp_config.json:\n"
+            + json.dumps(mcp_snip, indent=2)
+            + f"\n\n# Or run `sinter setup` for guided opt-in setup. Win98 UI: {base}/"
         )
 
     if h == "claude-code":

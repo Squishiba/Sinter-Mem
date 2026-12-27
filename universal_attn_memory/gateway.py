@@ -1209,6 +1209,121 @@ def _make_gateway_handler(gateway: SinterGateway) -> type[BaseHTTPRequestHandler
                             self.wfile.write(raw)
                     return
 
+            if api_path == "/api/recall":
+                user_session = None
+                if gateway.proxy.multi_user and gateway.proxy.vault_manager is not None:
+                    tok = gateway.proxy._extract_bearer_token(self.headers)
+                    try:
+                        user_session = gateway.proxy.vault_manager.authenticate_and_unlock(tok)
+                    except PermissionError:
+                        self._gw_send_json(401, {"error": "unauthorized"})
+                        return
+                try:
+                    length = int(self.headers.get("Content-Length", "0"))
+                    body = json.loads(self.rfile.read(length).decode("utf-8")) if length > 0 else {}
+                    if not isinstance(body, dict):
+                        raise ValueError("JSON body must be an object")
+                except Exception as exc:
+                    self._gw_send_json(400, {"error": f"invalid_json: {exc}"})
+                    return
+
+                query = str(body.get("query") or "").strip()
+                project = str(body.get("project") or gateway.config.default_project or "global").strip() or "global"
+                model = str(body.get("model") or "").strip()
+                session_id = str(body.get("session_id") or "default").strip() or "default"
+                sensitivity = str(body.get("sensitivity") or "").strip().lower()
+                source = str(body.get("source") or "hook").strip() or "hook"
+
+                if not query:
+                    self._gw_send_json(200, {"idle": True, "project": project, "latency_ms": 0.0, "injected_text": "", "notice": ""})
+                    return
+
+                t0 = time.perf_counter()
+                synth_payload = {
+                    "model": model,
+                    "messages": [{"role": "user", "content": query}],
+                }
+                hdr_overrides = {
+                    "X-Sinter-Project": project,
+                    "X-Sinter-Session": session_id,
+                    "X-Sinter-Injection-Mode": "cache_safe",
+                }
+                if model:
+                    hdr_overrides["X-Sinter-Model"] = model
+                if sensitivity:
+                    hdr_overrides["X-Sinter-Skill-Sensitivity"] = sensitivity
+                eff_hdrs = _HeaderOverlay(self.headers, hdr_overrides)
+
+                with gateway._lock:
+                    prev_kv = gateway.proxy.config.enable_vllm_attn_memory
+                    prev_fb = gateway.proxy.config.fallback_prompt_inject
+                    try:
+                        gateway.proxy.config.enable_vllm_attn_memory = False
+                        gateway.proxy.config.fallback_prompt_inject = True
+                        out_p, diag = gateway.proxy.prepare_request(
+                            synth_payload,
+                            eff_hdrs,
+                            user_session=user_session,
+                            api_format="openai",
+                        )
+                    finally:
+                        gateway.proxy.config.enable_vllm_attn_memory = prev_kv
+                        gateway.proxy.config.fallback_prompt_inject = prev_fb
+
+                gate_ms = (time.perf_counter() - t0) * 1000.0
+                behaviors = _split_csv(diag.get("X-Sinter-Active-Behaviors"))
+                facts = _split_csv(diag.get("X-Sinter-Active-Facts"))
+                skills = _split_csv(diag.get("X-Sinter-Active-Skills"))
+                maybe_skills = _split_csv(diag.get("X-Sinter-Maybe-Skills"))
+                always_on = _split_csv(diag.get("X-Sinter-Always-On"))
+
+                # Extract injected <sinter_memory> / system blocks cleanly
+                injected_parts: list[str] = []
+                msgs_out = out_p.get("messages") or []
+                for m in msgs_out:
+                    if isinstance(m, dict) and m.get("role") == "system" and m.get("content"):
+                        injected_parts.append(str(m["content"]))
+                if msgs_out and isinstance(msgs_out[-1], dict):
+                    last_c = str(msgs_out[-1].get("content") or "")
+                    idx_tag = last_c.find("<sinter_memory>")
+                    if idx_tag >= 0:
+                        injected_parts.append(last_c[idx_tag:].strip())
+                injected_text = "\n\n".join(injected_parts).strip()
+
+                is_active = bool(behaviors or facts or skills or maybe_skills or always_on)
+                gateway.activity.record({
+                    "event": ("used" if (behaviors or facts or skills) else "idle"),
+                    "model": model or source,
+                    "backend": source,
+                    "project": project,
+                    "api_format": "hook",
+                    "latency_ms": round(gate_ms, 2),
+                    "behaviors": behaviors,
+                    "facts": facts,
+                    "skills": skills,
+                    "maybe_skills": maybe_skills,
+                    "kv_mode": "hook_inject",
+                    "user_id": (user_session.user_id if user_session is not None else "local"),
+                })
+
+                notice = format_sinter_notice(diag, latency_ms=gate_ms, mode=gateway.response_notice)
+                self._gw_send_json(
+                    200,
+                    {
+                        "idle": not is_active,
+                        "project": project,
+                        "latency_ms": round(gate_ms, 2),
+                        "behaviors": behaviors,
+                        "exact_facts": facts,
+                        "active_skills": skills,
+                        "maybe_skills": maybe_skills,
+                        "always_on": always_on,
+                        "injected_text": injected_text,
+                        "notice": notice,
+                    },
+                )
+                return
+
             if api_path == "/api/activity/config":
                 if gateway.proxy.multi_user and gateway.proxy.vault_manager is not None:
                     tok = gateway.proxy._extract_bearer_token(self.headers)

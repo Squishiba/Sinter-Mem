@@ -45,6 +45,7 @@ from universal_attn_memory import (
     parse_gateway_route,
     run_interactive_setup,
 )
+from universal_attn_memory.hook_cli import handle_antigravity_hook, handle_claude_code_hook
 
 
 def _start_mock_backend(model_id: str, *, mode: str = "openai") -> tuple[ThreadingHTTPServer, list[dict]]:
@@ -177,10 +178,12 @@ def test_toml_route_parser_and_cli_connect() -> None:
     for h in SUPPORTED_HARNESSES:
         snip = format_connect_snippet(h, url="http://127.0.0.1:8770", project="my-repo", model="nemochonk")
         assert snip.strip(), f"empty snippet for {h}"
-        if h != "mcp":
-            assert "/p/my-repo" in snip
-        else:
+        if h == "mcp":
             assert "sinter-mcp" in snip
+        elif h == "antigravity":
+            assert "sinter-hook antigravity" in snip and "my-repo" in snip
+        else:
+            assert "/p/my-repo" in snip
 
     p_help = subprocess.run(
         [sys.executable, "-m", "universal_attn_memory.cli", "--help"],
@@ -664,8 +667,10 @@ def test_responses_api_title_skip_write_only_mcp_and_setup_consent() -> None:
         assert wenv["OPENAI_BASE_URL"] == "http://127.0.0.1:8770/p/my-repo/v1"
         assert wenv["ANTHROPIC_BASE_URL"] == "http://127.0.0.1:8770/p/my-repo"
 
-        # 5. Explicit-consent sinter setup across OpenCode + Claude Code + Codex + Continue:
+        # 5. Explicit-consent sinter setup across OpenCode + Antigravity + Claude Code + Codex + Continue:
         oc_path = pathlib.Path(td) / "opencode.jsonc"
+        agy_dir = pathlib.Path(td) / "gemini_config"
+        agy_dir.mkdir()
         cc_path = pathlib.Path(td) / "claude_settings.json"
         cx_path = pathlib.Path(td) / "codex_config.toml"
         ct_path = pathlib.Path(td) / "continue_config.json"
@@ -686,12 +691,13 @@ def test_responses_api_title_skip_write_only_mcp_and_setup_consent() -> None:
         toml_out = pathlib.Path(td) / "sinter.toml"
 
         #    (a) Declining all prompts modifies ZERO files
-        ans_no = iter(["n", "n", "3", "n", "n", "n"])
+        ans_no = iter(["n", "n", "3", "n", "n", "n", "n", "n"])
         res_no = run_interactive_setup(
             config_out=toml_out,
             db_path=str(db_path),
             port=8770,
             opencode_config_path=oc_path,
+            antigravity_config_dir=agy_dir,
             claude_settings_path=cc_path,
             codex_config_path=cx_path,
             continue_config_path=ct_path,
@@ -701,18 +707,20 @@ def test_responses_api_title_skip_write_only_mcp_and_setup_consent() -> None:
             env={},
         )
         assert res_no["wrote_toml"] is False and not toml_out.exists()
+        assert not (agy_dir / "hooks.json").exists() and not (agy_dir / "mcp_config.json").exists()
         assert oc_path.read_text(encoding="utf-8") == orig_oc
         assert cc_path.read_text(encoding="utf-8") == orig_cc
         assert cx_path.read_text(encoding="utf-8") == orig_cx
         assert ct_path.read_text(encoding="utf-8") == orig_ct
 
-        #    (b) Accepting scan + write + transparent OpenCode + write-only MCP + Claude Code + Codex + Continue
-        ans_yes = iter(["y", "y", "1", "y", "y", "y", "y", "y"])
+        #    (b) Accepting scan + write + transparent OpenCode + write-only MCP + Antigravity + Claude Code + Codex + Continue
+        ans_yes = iter(["y", "y", "1", "y", "y", "y", "y", "y", "y", "y"])
         res_yes = run_interactive_setup(
             config_out=toml_out,
             db_path=str(db_path),
             port=8770,
             opencode_config_path=oc_path,
+            antigravity_config_dir=agy_dir,
             claude_settings_path=cc_path,
             codex_config_path=cx_path,
             continue_config_path=ct_path,
@@ -721,6 +729,11 @@ def test_responses_api_title_skip_write_only_mcp_and_setup_consent() -> None:
             scan_ports=[(srv_oai.server_port, "mock-local")],
             env={"ANTHROPIC_API_KEY": "present"},
         )
+        assert res_yes["antigravity_hook_updated"] is True and res_yes["antigravity_mcp_updated"] is True
+        agy_h = json.loads((agy_dir / "hooks.json").read_text(encoding="utf-8"))
+        assert "sinter-hook antigravity" in agy_h["sinter"]["PreInvocation"][0]["command"]
+        agy_m = json.loads((agy_dir / "mcp_config.json").read_text(encoding="utf-8"))
+        assert "--write-only" in agy_m["mcpServers"]["sinter"]["args"]
         assert res_yes["wrote_toml"] is True and toml_out.exists()
         assert len(res_yes["backends_found"]) == 2
         assert res_yes["opencode_mode"] == "transparent"
@@ -872,6 +885,27 @@ def test_thinking_and_footer_notices_history_strip_and_activity_feed() -> None:
                 {"model": "mimo-v2.6-flash", "messages": [{"role": "user", "content": "What are my cats named?"}]},
             )
             assert not json.loads(raw_off)["choices"][0]["message"].get("reasoning_content")
+
+            # 7. Native lifecycle hooks via /api/recall (Antigravity PreInvocation & Claude Code UserPromptSubmit)
+            _http_post(gw_url + "/api/activity/config", {"response_notice": "thinking"})
+            # Antigravity fresh user turn (invocationNum=0) matching CAT-FACT -> strict protojson injectSteps + user_markdown
+            agy_hit = handle_antigravity_hook(
+                {"invocationNum": 0, "lastUserInput": "What are my cats named?", "conversationId": "c1", "modelName": "gemini"},
+                gateway_url=gw_url,
+            )
+            sys_obj = agy_hit["injectSteps"][0]["systemMessage"]
+            assert "Tracer and Susie" in sys_obj["systemMessage"]
+            assert "[Sinter] used CAT-FACT" in sys_obj["metadata"]["user_markdown"]
+            # Antigravity tool continuation (invocationNum=1) -> {} (zero spam!)
+            assert handle_antigravity_hook({"invocationNum": 1, "lastUserInput": "What are my cats named?"}, gateway_url=gw_url) == {}
+            # Antigravity idle turn -> {} (0 extra tokens!)
+            assert handle_antigravity_hook({"invocationNum": 0, "lastUserInput": "Explain photosynthesis"}, gateway_url=gw_url) == {}
+            # Claude Code UserPromptSubmit hook -> hookSpecificOutput.additionalContext
+            cc_hit = handle_claude_code_hook({"prompt": "What are my cats named?", "session_id": "s1"}, gateway_url=gw_url)
+            assert cc_hit["hookSpecificOutput"]["hookEventName"] == "UserPromptSubmit"
+            assert "Tracer and Susie" in cc_hit["hookSpecificOutput"]["additionalContext"]
+            # Offline gateway fails open cleanly to {}
+            assert handle_antigravity_hook({"invocationNum": 0, "lastUserInput": "cats"}, gateway_url="http://127.0.0.1:1", timeout_s=0.2) == {}
         finally:
             httpd.shutdown()
             httpd.server_close()

@@ -2,6 +2,15 @@
 
 All notable changes to **Sinter (`sinter-memory`)** are documented in this file.
 
+## v0.4.3 — Seamless Native Lifecycle Hooks for Antigravity & OAuth Claude Code (`sinter-hook`)
+
+### Pure-Stdlib Lifecycle Hook Bridge (`hook_cli.py`, `gateway.py`)
+- Added **`POST /api/recall`** on `SinterGateway`: runs the warm local CPU semantic router + project/model scoping + skill hysteresis in ~10–15 ms and logs every hook turn to the live Win98 `Activity` feed.
+- Added **`sinter-hook`** (`universal_attn_memory/hook_cli.py`): zero-torch pure-stdlib hook CLI (~30–40 ms total round-trip, fails open to `{}` if gateway is offline):
+  - **`sinter-hook antigravity`**: Antigravity `PreInvocation` hook (`~/.gemini/config/hooks.json`) — automatically debounced on `invocationNum == 0`, returns `{}` on idle turns (`0` extra tokens), and injects `<sinter_memory>` + native `metadata.user_markdown` inline badge on active matches with **zero tool calls for recall**.
+  - **`sinter-hook claude-code`**: Claude Code `UserPromptSubmit` hook (`~/.claude/settings.json`) — enables seamless auto-recall even on OAuth / Claude Max plans without overriding `ANTHROPIC_BASE_URL`.
+- Added explicit opt-in **Antigravity** (`hooks.json` + `mcp_config.json --write-only`) and **Claude Code hook** support to `sinter setup` and `sinter connect antigravity`.
+
 ## v0.4.2 — Strict Gating for Pinned Memories & Quiet Multi-Step Tool Loops
 
 ### Bug Fixes (`semantic_router.py`, `proxy.py`)
