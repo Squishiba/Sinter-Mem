@@ -18,6 +18,7 @@ hosted APIs (Anthropic / OpenAI / OpenRouter / Gemini), and the Windows 98 UI:
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass, field
 import fnmatch
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -25,11 +26,13 @@ import ipaddress
 import json
 import os
 import pathlib
+import queue
 import re
 import threading
+import time
 from typing import Any, Sequence
 import urllib.error
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 import urllib.request
 
 try:
@@ -156,6 +159,7 @@ class GatewayConfig:
     enable_ui: bool = True
     ui_default_tab: str = "db"
     timeout_s: float = 120.0
+    response_notice: str = "thinking"  # "thinking" | "thinking_always" | "footer" | "off"
     backends: list[BackendSpec] = field(default_factory=list)
 
 
@@ -260,6 +264,7 @@ def load_gateway_config(path: str | pathlib.Path) -> GatewayConfig:
         enable_ui=bool(gw.get("enable_ui", True)),
         ui_default_tab=str(gw.get("ui_default_tab", "db")),
         timeout_s=float(gw.get("timeout_s", 120.0)),
+        response_notice=str(gw.get("response_notice", "thinking")),
         backends=backends,
     )
 
@@ -287,6 +292,7 @@ default_project = "global"
 router = "semantic"               # "semantic" (local CPU MiniLM, ~5-12ms) or "keyword"
 embed_model = ""                  # "" = auto-detect cached all-MiniLM-L6-v2 with hash fallback
 injection_mode = "cache_safe"     # Keeps pinned rules in system prefix & dynamic memories on user tail
+response_notice = "thinking"      # "thinking" (collapsible Reasoning block), "thinking_always", "footer", or "off"
 enable_ui = true
 
 # Local inference server (vLLM, llama-server, Ollama) — auto-uses 0-token KV/SSM when compiled!
@@ -374,6 +380,390 @@ class _HeaderOverlay:
         return default
 
 
+RESPONSE_NOTICE_MODES: tuple[str, ...] = ("thinking", "thinking_always", "footer", "off")
+
+
+class ActivityFeed:
+    """Thread-safe ring buffer + SSE pub/sub stream of live Sinter gateway events."""
+
+    def __init__(self, maxlen: int = 200) -> None:
+        self._events: deque[dict[str, Any]] = deque(maxlen=max(10, int(maxlen)))
+        self._subs: set[queue.Queue[dict[str, Any]]] = set()
+        self._seq = 0
+        self._lock = threading.Lock()
+
+    def record(self, event: dict[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            self._seq += 1
+            item = {
+                "seq": self._seq,
+                "ts": round(time.time(), 3),
+                **event,
+            }
+            self._events.append(item)
+            subs = list(self._subs)
+        for q in subs:
+            try:
+                q.put_nowait(item)
+            except queue.Full:
+                pass
+        return item
+
+    def recent(self, *, limit: int = 50, user_id: str | None = None) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = list(self._events)
+        if user_id is not None:
+            rows = [r for r in rows if r.get("user_id") == user_id]
+        return rows[-max(1, int(limit)) :]
+
+    def subscribe(self) -> queue.Queue[dict[str, Any]]:
+        q: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=128)
+        with self._lock:
+            self._subs.add(q)
+        return q
+
+    def unsubscribe(self, q: queue.Queue[dict[str, Any]]) -> None:
+        with self._lock:
+            self._subs.discard(q)
+
+
+def _split_csv(val: str | None) -> list[str]:
+    if not val:
+        return []
+    return [x.strip() for x in str(val).split(",") if x.strip()]
+
+
+def format_sinter_notice(
+    diag_headers: dict[str, str],
+    *,
+    latency_ms: float = 0.0,
+    mode: str = "thinking",
+    minted_ids: Sequence[str] = (),
+) -> str:
+    """Build a concise 1-line Sinter activity notice (empty string when silent)."""
+    m = (mode or "off").strip().lower()
+    if m == "off" or diag_headers.get("X-Sinter-Skipped"):
+        return ""
+    behaviors = _split_csv(diag_headers.get("X-Sinter-Active-Behaviors"))
+    facts = _split_csv(diag_headers.get("X-Sinter-Active-Facts"))
+    skills = _split_csv(diag_headers.get("X-Sinter-Active-Skills"))
+    used = list(dict.fromkeys(behaviors + facts + skills))
+    minted = [str(x) for x in minted_ids if str(x).strip()]
+    project = diag_headers.get("X-Sinter-Project") or "global"
+    ms_str = f"{latency_ms:.0f}ms" if latency_ms >= 1.0 else f"{latency_ms:.1f}ms"
+
+    parts: list[str] = []
+    if used:
+        parts.append("used " + ", ".join(used))
+    if minted:
+        parts.append("minted " + ", ".join(minted))
+    if not parts:
+        if m == "thinking_always":
+            parts.append("idle · 0 extra tokens")
+        else:
+            return ""
+    return f"[Sinter] {' · '.join(parts)} ({project} · {ms_str})"
+
+
+def _inject_notice_json(raw: bytes, *, notice: str, mode: str, api_fmt: str) -> bytes:
+    """Inject a Sinter notice into a non-streaming JSON LLM response."""
+    if not notice:
+        return raw
+    try:
+        obj = json.loads(raw.decode("utf-8"))
+        if not isinstance(obj, dict):
+            return raw
+    except Exception:
+        return raw
+
+    footer = f"\n\n---\n*{notice}*"
+    use_thinking = mode in ("thinking", "thinking_always") and api_fmt == "openai"
+
+    if api_fmt == "openai":
+        choices = obj.get("choices")
+        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+            return raw
+        msg = choices[0].get("message")
+        if not isinstance(msg, dict):
+            return raw
+        if use_thinking:
+            prev_r = msg.get("reasoning_content")
+            msg["reasoning_content"] = f"{notice}\n\n{prev_r}" if prev_r else notice
+        else:
+            if msg.get("tool_calls"):
+                return raw
+            content = msg.get("content")
+            if isinstance(content, str) and content.strip():
+                msg["content"] = content + footer
+            else:
+                return raw
+        return json.dumps(obj).encode("utf-8")
+
+    if api_fmt == "anthropic":
+        if obj.get("stop_reason") == "tool_use":
+            return raw
+        blocks = obj.get("content")
+        if not isinstance(blocks, list):
+            return raw
+        if any(isinstance(b, dict) and b.get("type") == "tool_use" for b in blocks):
+            return raw
+        for blk in reversed(blocks):
+            if isinstance(blk, dict) and blk.get("type") == "text" and isinstance(blk.get("text"), str):
+                blk["text"] = blk["text"] + footer
+                return json.dumps(obj).encode("utf-8")
+        return raw
+
+    if api_fmt == "responses":
+        out = obj.get("output")
+        if not isinstance(out, list):
+            return raw
+        if any(isinstance(it, dict) and it.get("type") == "function_call" for it in out):
+            return raw
+        for it in reversed(out):
+            if isinstance(it, dict) and it.get("type") == "message" and isinstance(it.get("content"), list):
+                for part in reversed(it["content"]):
+                    if isinstance(part, dict) and part.get("type") == "output_text" and isinstance(part.get("text"), str):
+                        part["text"] = part["text"] + footer
+                        return json.dumps(obj).encode("utf-8")
+        return raw
+
+    return raw
+
+
+def _stream_response_with_notice(
+    resp: Any,
+    wfile: Any,
+    *,
+    notice: str,
+    mode: str,
+    api_fmt: str,
+) -> None:
+    """Stream SSE chunks from upstream, injecting Sinter's thinking or footer notice safely."""
+    if not notice:
+        while True:
+            chunk = resp.readline()
+            if not chunk:
+                break
+            try:
+                wfile.write(chunk)
+                wfile.flush()
+            except BrokenPipeError:
+                break
+        return
+
+    footer = f"\n\n---\n*{notice}*"
+    use_thinking = mode in ("thinking", "thinking_always") and api_fmt == "openai"
+
+    if api_fmt == "openai":
+        emitted_thinking = False
+        emitted_footer = False
+        saw_tool_call = False
+        saw_text = False
+        last_meta: dict[str, Any] = {"id": "sinter-notice", "created": int(time.time()), "model": ""}
+
+        while True:
+            chunk = resp.readline()
+            if not chunk:
+                break
+            try:
+                line_s = chunk.decode("utf-8", "ignore")
+            except Exception:
+                line_s = ""
+
+            if line_s.startswith("data:"):
+                data_str = line_s[5:].strip()
+                if data_str == "[DONE]":
+                    if (not use_thinking) and (not emitted_footer) and saw_text and (not saw_tool_call):
+                        f_chunk = {
+                            "id": last_meta["id"],
+                            "object": "chat.completion.chunk",
+                            "created": last_meta["created"],
+                            "model": last_meta["model"],
+                            "choices": [{"index": 0, "delta": {"content": footer}, "finish_reason": None}],
+                        }
+                        try:
+                            wfile.write(f"data: {json.dumps(f_chunk)}\n\n".encode("utf-8"))
+                            emitted_footer = True
+                        except BrokenPipeError:
+                            break
+                    try:
+                        wfile.write(chunk)
+                        wfile.flush()
+                    except BrokenPipeError:
+                        break
+                    continue
+
+                if data_str.startswith("{"):
+                    try:
+                        parsed = json.loads(data_str)
+                        if isinstance(parsed, dict):
+                            if parsed.get("id"):
+                                last_meta["id"] = parsed["id"]
+                            if parsed.get("created"):
+                                last_meta["created"] = parsed["created"]
+                            if parsed.get("model"):
+                                last_meta["model"] = parsed["model"]
+                            if use_thinking and not emitted_thinking:
+                                t_chunk = {
+                                    "id": last_meta["id"],
+                                    "object": "chat.completion.chunk",
+                                    "created": last_meta["created"],
+                                    "model": last_meta["model"],
+                                    "choices": [
+                                        {
+                                            "index": 0,
+                                            "delta": {"role": "assistant", "reasoning_content": f"{notice}\n\n"},
+                                            "finish_reason": None,
+                                        }
+                                    ],
+                                }
+                                wfile.write(f"data: {json.dumps(t_chunk)}\n\n".encode("utf-8"))
+                                wfile.flush()
+                                emitted_thinking = True
+                            ch0 = (parsed.get("choices") or [None])[0]
+                            if isinstance(ch0, dict):
+                                delta = ch0.get("delta") or {}
+                                if isinstance(delta, dict):
+                                    if delta.get("tool_calls"):
+                                        saw_tool_call = True
+                                    if delta.get("content"):
+                                        saw_text = True
+                                if (
+                                    (not use_thinking)
+                                    and (not emitted_footer)
+                                    and saw_text
+                                    and (not saw_tool_call)
+                                    and ch0.get("finish_reason") == "stop"
+                                ):
+                                    f_chunk = {
+                                        "id": last_meta["id"],
+                                        "object": "chat.completion.chunk",
+                                        "created": last_meta["created"],
+                                        "model": last_meta["model"],
+                                        "choices": [{"index": 0, "delta": {"content": footer}, "finish_reason": None}],
+                                    }
+                                    wfile.write(f"data: {json.dumps(f_chunk)}\n\n".encode("utf-8"))
+                                    emitted_footer = True
+                    except BrokenPipeError:
+                        break
+                    except Exception:
+                        pass
+
+            try:
+                wfile.write(chunk)
+                wfile.flush()
+            except BrokenPipeError:
+                break
+        return
+
+    if api_fmt == "anthropic":
+        saw_tool_use = False
+        saw_text = False
+        max_block_idx = -1
+        emitted_footer = False
+        while True:
+            chunk = resp.readline()
+            if not chunk:
+                break
+            line_s = chunk.decode("utf-8", "ignore")
+            if line_s.startswith("data:"):
+                data_str = line_s[5:].strip()
+                if data_str.startswith("{"):
+                    try:
+                        parsed = json.loads(data_str)
+                        etype = parsed.get("type")
+                        if etype == "content_block_start":
+                            idx = int(parsed.get("index", max_block_idx + 1))
+                            max_block_idx = max(max_block_idx, idx)
+                            cb = parsed.get("content_block") or {}
+                            if cb.get("type") == "tool_use":
+                                saw_tool_use = True
+                            elif cb.get("type") == "text":
+                                saw_text = True
+                        elif etype == "content_block_delta":
+                            if (parsed.get("delta") or {}).get("type") == "text_delta":
+                                saw_text = True
+                    except Exception:
+                        pass
+            elif line_s.startswith("event:"):
+                ev = line_s[6:].strip()
+                if ev in ("message_delta", "message_stop") and (not emitted_footer) and saw_text and (not saw_tool_use):
+                    new_idx = max_block_idx + 1
+                    injected = (
+                        f"event: content_block_start\n"
+                        f"data: {json.dumps({'type': 'content_block_start', 'index': new_idx, 'content_block': {'type': 'text', 'text': ''}})}\n\n"
+                        f"event: content_block_delta\n"
+                        f"data: {json.dumps({'type': 'content_block_delta', 'index': new_idx, 'delta': {'type': 'text_delta', 'text': footer}})}\n\n"
+                        f"event: content_block_stop\n"
+                        f"data: {json.dumps({'type': 'content_block_stop', 'index': new_idx})}\n\n"
+                    ).encode("utf-8")
+                    try:
+                        wfile.write(injected)
+                        wfile.flush()
+                        emitted_footer = True
+                    except BrokenPipeError:
+                        break
+            try:
+                wfile.write(chunk)
+                wfile.flush()
+            except BrokenPipeError:
+                break
+        return
+
+    if api_fmt == "responses":
+        saw_fn_call = False
+        emitted_footer = False
+        while True:
+            chunk = resp.readline()
+            if not chunk:
+                break
+            line_s = chunk.decode("utf-8", "ignore")
+            if line_s.startswith("data:"):
+                data_str = line_s[5:].strip()
+                if data_str.startswith("{"):
+                    try:
+                        parsed = json.loads(data_str)
+                        etype = parsed.get("type")
+                        if etype == "response.output_item.added" and (parsed.get("item") or {}).get("type") == "function_call":
+                            saw_fn_call = True
+                        elif etype == "response.output_text.done" and (not emitted_footer) and (not saw_fn_call):
+                            delta_ev = {
+                                "type": "response.output_text.delta",
+                                "item_id": parsed.get("item_id", ""),
+                                "output_index": parsed.get("output_index", 0),
+                                "content_index": parsed.get("content_index", 0),
+                                "delta": footer,
+                            }
+                            wfile.write(
+                                f"event: response.output_text.delta\ndata: {json.dumps(delta_ev)}\n\n".encode("utf-8")
+                            )
+                            if isinstance(parsed.get("text"), str):
+                                parsed["text"] = parsed["text"] + footer
+                                chunk = f"data: {json.dumps(parsed)}\n".encode("utf-8")
+                            emitted_footer = True
+                    except BrokenPipeError:
+                        break
+                    except Exception:
+                        pass
+            try:
+                wfile.write(chunk)
+                wfile.flush()
+            except BrokenPipeError:
+                break
+        return
+
+    # Generic fallback
+    while True:
+        chunk = resp.readline()
+        if not chunk:
+            break
+        try:
+            wfile.write(chunk)
+            wfile.flush()
+        except BrokenPipeError:
+            break
+
+
 class SinterGateway:
     """Unified multi-backend Sinter gateway (proxy + semantic gate + embedded Win98 UI)."""
 
@@ -388,6 +778,9 @@ class SinterGateway:
         self.backends: list[BackendSpec] = list(config.backends)
         self._backends_by_name: dict[str, BackendSpec] = {b.name: b for b in self.backends}
         self._lock = threading.RLock()
+        rn = (config.response_notice or "thinking").strip().lower()
+        self.response_notice: str = rn if rn in RESPONSE_NOTICE_MODES else "thinking"
+        self.activity = ActivityFeed(maxlen=200)
 
         # Single shared semantic router (or keyword fallback)
         if semantic_router is not None:
@@ -510,6 +903,7 @@ class SinterGateway:
         base.update({
             "gateway": True,
             "ui_enabled": self.console_state is not None,
+            "response_notice": self.response_notice,
             "backends": [
                 {
                     "name": b.name,
@@ -689,12 +1083,70 @@ def _make_gateway_handler(gateway: SinterGateway) -> type[BaseHTTPRequestHandler
             return hdrs
 
         def do_GET(self) -> None:
-            proj_hint, backend_hint, api_path, _ = parse_gateway_route(self.path)
+            proj_hint, backend_hint, api_path, qs = parse_gateway_route(self.path)
             if api_path == "/health":
                 self._gw_send_json(200, gateway.health_dict())
                 return
             if api_path == "/v1/models":
                 self._gw_send_json(200, gateway.aggregate_models(self.headers, backend_hint=backend_hint))
+                return
+            if api_path == "/api/activity":
+                uid: str | None = None
+                if gateway.proxy.multi_user and gateway.proxy.vault_manager is not None:
+                    tok = gateway.proxy._extract_bearer_token(self.headers)
+                    try:
+                        uid = gateway.proxy.vault_manager.authenticate_and_unlock(tok).user_id
+                    except PermissionError:
+                        self._gw_send_json(401, {"error": "unauthorized"})
+                        return
+                qparams = parse_qs(qs)
+                lim = int((qparams.get("limit") or ["50"])[0])
+                events = gateway.activity.recent(limit=lim, user_id=uid)
+                self._gw_send_json(
+                    200,
+                    {
+                        "events": events,
+                        "count": len(events),
+                        "response_notice": gateway.response_notice,
+                        "notice_modes": list(RESPONSE_NOTICE_MODES),
+                    },
+                )
+                return
+            if api_path == "/api/activity/stream":
+                uid = None
+                if gateway.proxy.multi_user and gateway.proxy.vault_manager is not None:
+                    qparams = parse_qs(qs)
+                    tok = gateway.proxy._extract_bearer_token(self.headers) or str((qparams.get("token") or [""])[0])
+                    try:
+                        uid = gateway.proxy.vault_manager.authenticate_and_unlock(tok).user_id
+                    except PermissionError:
+                        self._gw_send_json(401, {"error": "unauthorized"})
+                        return
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.close_connection = True
+                sub_q = gateway.activity.subscribe()
+                try:
+                    for ev in gateway.activity.recent(limit=25, user_id=uid):
+                        self.wfile.write(f"data: {json.dumps(ev)}\n\n".encode("utf-8"))
+                    self.wfile.flush()
+                    while True:
+                        try:
+                            ev = sub_q.get(timeout=15.0)
+                            if uid is not None and ev.get("user_id") != uid:
+                                continue
+                            self.wfile.write(f"data: {json.dumps(ev)}\n\n".encode("utf-8"))
+                            self.wfile.flush()
+                        except queue.Empty:
+                            self.wfile.write(b": keepalive\n\n")
+                            self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    pass
+                finally:
+                    gateway.activity.unsubscribe(sub_q)
                 return
             if gateway.console_state is not None:
                 super().do_GET()
@@ -757,6 +1209,26 @@ def _make_gateway_handler(gateway: SinterGateway) -> type[BaseHTTPRequestHandler
                             self.wfile.write(raw)
                     return
 
+            if api_path == "/api/activity/config":
+                if gateway.proxy.multi_user and gateway.proxy.vault_manager is not None:
+                    tok = gateway.proxy._extract_bearer_token(self.headers)
+                    try:
+                        gateway.proxy.vault_manager.authenticate_and_unlock(tok)
+                    except PermissionError:
+                        self._gw_send_json(401, {"error": "unauthorized"})
+                        return
+                try:
+                    length = int(self.headers.get("Content-Length", "0"))
+                    body = json.loads(self.rfile.read(length).decode("utf-8")) if length > 0 else {}
+                    mode = str(body.get("response_notice") or "").strip().lower()
+                    if mode not in RESPONSE_NOTICE_MODES:
+                        raise ValueError(f"response_notice must be one of {RESPONSE_NOTICE_MODES}")
+                    gateway.response_notice = mode
+                    self._gw_send_json(200, {"ok": True, "response_notice": gateway.response_notice})
+                except Exception as exc:
+                    self._gw_send_json(400, {"error": str(exc)})
+                return
+
             if api_path not in ("/v1/chat/completions", "/v1/completions", "/v1/messages", "/v1/responses"):
                 if gateway.console_state is not None:
                     super().do_POST()
@@ -797,6 +1269,7 @@ def _make_gateway_handler(gateway: SinterGateway) -> type[BaseHTTPRequestHandler
                 self._gw_send_json(400, {"error": str(exc)})
                 return
 
+            t_gate0 = time.perf_counter()
             out_payload, diag_headers = gateway.prepare_for_backend(
                 payload,
                 self.headers,
@@ -807,6 +1280,40 @@ def _make_gateway_handler(gateway: SinterGateway) -> type[BaseHTTPRequestHandler
                 api_format=api_fmt,
                 user_session=user_session,
             )
+            gate_ms = (time.perf_counter() - t_gate0) * 1000.0
+            diag_headers["X-Sinter-Latency-Ms"] = f"{gate_ms:.1f}"
+
+            behaviors = _split_csv(diag_headers.get("X-Sinter-Active-Behaviors"))
+            facts = _split_csv(diag_headers.get("X-Sinter-Active-Facts"))
+            skills = _split_csv(diag_headers.get("X-Sinter-Active-Skills"))
+            maybe_skills = _split_csv(diag_headers.get("X-Sinter-Maybe-Skills"))
+            ev_kind = (
+                "skipped"
+                if diag_headers.get("X-Sinter-Skipped")
+                else ("used" if (behaviors or facts or skills) else "idle")
+            )
+            gateway.activity.record({
+                "event": ev_kind,
+                "model": diag_headers.get("X-Sinter-Model") or fwd_model,
+                "backend": backend.name,
+                "project": diag_headers.get("X-Sinter-Project") or "global",
+                "api_format": api_fmt,
+                "latency_ms": round(gate_ms, 2),
+                "behaviors": behaviors,
+                "facts": facts,
+                "skills": skills,
+                "maybe_skills": maybe_skills,
+                "kv_mode": diag_headers.get("X-Sinter-KV-Mode", ""),
+                "user_id": (user_session.user_id if user_session is not None else "local"),
+            })
+
+            hdr_notice = self.headers.get("X-Sinter-Notice")
+            eff_notice_mode = (
+                str(hdr_notice).strip().lower()
+                if (hdr_notice and str(hdr_notice).strip().lower() in RESPONSE_NOTICE_MODES)
+                else gateway.response_notice
+            )
+            notice_text = format_sinter_notice(diag_headers, latency_ms=gate_ms, mode=eff_notice_mode)
 
             is_stream = bool(out_payload.get("stream", False))
             target_url = backend.upstream + api_path + (f"?{qs}" if qs else "")
@@ -842,17 +1349,17 @@ def _make_gateway_handler(gateway: SinterGateway) -> type[BaseHTTPRequestHandler
                         self.send_header(k, v)
                     self.end_headers()
                     self.close_connection = True
-                    while True:
-                        chunk = resp.readline()
-                        if not chunk:
-                            break
-                        try:
-                            self.wfile.write(chunk)
-                            self.wfile.flush()
-                        except BrokenPipeError:
-                            break
+                    _stream_response_with_notice(
+                        resp,
+                        self.wfile,
+                        notice=notice_text,
+                        mode=eff_notice_mode,
+                        api_fmt=api_fmt,
+                    )
                 else:
                     raw = resp.read()
+                    if resp.status == 200 and notice_text:
+                        raw = _inject_notice_json(raw, notice=notice_text, mode=eff_notice_mode, api_fmt=api_fmt)
                     self.send_response(resp.status)
                     self.send_header("Content-Type", resp.headers.get("Content-Type", "application/json"))
                     self.send_header("Content-Length", str(len(raw)))

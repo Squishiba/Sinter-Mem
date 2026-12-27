@@ -116,6 +116,42 @@ def default_keyword_router(
     return [ls for _, ls in hits]
 
 
+_SINTER_FOOTER_RE = re.compile(r"\n{1,2}---\n\*\[Sinter\][^\n]*\*\s*$")
+
+
+def strip_sinter_notices(payload: dict[str, Any]) -> None:
+    """Strip Sinter's own previous inline footers from assistant history before forwarding upstream."""
+    for container_key in ("messages", "input"):
+        items = payload.get(container_key)
+        if not isinstance(items, list):
+            continue
+        changed = False
+        new_items = list(items)
+        for idx, item in enumerate(new_items):
+            if not isinstance(item, dict) or str(item.get("role", "")).lower() != "assistant":
+                continue
+            content = item.get("content")
+            if isinstance(content, str):
+                cleaned = _SINTER_FOOTER_RE.sub("", content)
+                if cleaned != content:
+                    new_items[idx] = {**item, "content": cleaned}
+                    changed = True
+            elif isinstance(content, list):
+                new_blocks = list(content)
+                b_changed = False
+                for bi, blk in enumerate(new_blocks):
+                    if isinstance(blk, dict) and isinstance(blk.get("text"), str):
+                        cleaned = _SINTER_FOOTER_RE.sub("", blk["text"])
+                        if cleaned != blk["text"]:
+                            new_blocks[bi] = {**blk, "text": cleaned}
+                            b_changed = True
+                if b_changed:
+                    new_items[idx] = {**item, "content": new_blocks}
+                    changed = True
+        if changed:
+            payload[container_key] = new_items
+
+
 def _extract_latest_user_text(payload: dict[str, Any]) -> str:
     messages = payload.get("messages")
     if isinstance(messages, list):
@@ -496,6 +532,7 @@ class SinterOpenAIProxy:
     ) -> tuple[dict[str, Any], dict[str, str]]:
         """Augment an OpenAI or Anthropic request payload & return diagnostic headers."""
         out_payload = dict(payload)
+        strip_sinter_notices(out_payload)
         is_anthropic = (api_format == "anthropic")
         is_responses = (api_format == "responses")
         project_id = self._resolve_project_id(headers, out_payload)

@@ -79,11 +79,18 @@ def _start_mock_backend(model_id: str, *, mode: str = "openai") -> tuple[Threadi
             if payload.get("stream"):
                 chunks = (
                     [
-                        b"event: content_block_delta\ndata: {\"delta\":{\"text\":\"anth-stream\"}}\n\n",
-                        b"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+                        b'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n',
+                        b'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"anth-stream"}}\n\n',
+                        b'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n',
+                        b'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"}}\n\n',
+                        b'event: message_stop\ndata: {"type":"message_stop"}\n\n',
                     ]
                     if mode == "anthropic"
-                    else [b'data: {"choices":[{"delta":{"content":"oai-stream"}}]}\n\n', b"data: [DONE]\n\n"]
+                    else [
+                        b'data: {"id":"cmpl-1","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":{"content":"oai-stream"},"finish_reason":null}]}\n\n',
+                        b'data: {"id":"cmpl-1","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n',
+                        b"data: [DONE]\n\n",
+                    ]
                 )
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
@@ -714,12 +721,131 @@ def test_responses_api_title_skip_write_only_mcp_and_setup_consent() -> None:
     print("[PASS] test_responses_api_title_skip_write_only_mcp_and_setup_consent")
 
 
+def test_thinking_and_footer_notices_history_strip_and_activity_feed() -> None:
+    """Verify OpenAI reasoning_content (collapsible Thinking), Anthropic auto-stripped
+    footer, history stripping, and /api/activity + /api/activity/config."""
+    srv_oai, cap_oai = _start_mock_backend("mimo-v2.6-flash", mode="openai")
+    srv_anth, cap_anth = _start_mock_backend("claude-haiku-5-5", mode="anthropic")
+
+    with tempfile.TemporaryDirectory() as td:
+        db_path = pathlib.Path(td) / "sinter.db"
+        with SQLiteLessonStore(db_path) as db:
+            db.put(StoredLesson(
+                lesson_id="CAT-FACT",
+                rule="The user's cats are named Tracer and Susie.",
+                memory_type="exact_fact",
+                project_id="global",
+                pinned=False,
+                applicable=["cats named Tracer Susie"],
+            ))
+
+        cfg = GatewayConfig(
+            host="127.0.0.1",
+            port=0,
+            db_path=str(db_path),
+            response_notice="thinking",
+            enable_ui=False,
+            backends=[
+                BackendSpec(name="oai", upstream=f"http://127.0.0.1:{srv_oai.server_port}", protocol="openai", models=["mimo-*"], kv_memory="off"),
+                BackendSpec(name="anth", upstream=f"http://127.0.0.1:{srv_anth.server_port}", protocol="anthropic", models=["claude-*"], kv_memory="off"),
+            ],
+        )
+        httpd, gw = create_gateway_server(cfg, embedder=HashNgramEmbedder())
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        gw_url = f"http://127.0.0.1:{httpd.server_port}"
+
+        try:
+            # 1. OpenAI non-streaming JSON -> injects into reasoning_content, content stays clean!
+            st, _, raw = _http_post(
+                gw_url + "/v1/chat/completions",
+                {"model": "mimo-v2.6-flash", "messages": [{"role": "user", "content": "What are my cats named?"}]},
+            )
+            j = json.loads(raw)
+            msg = j["choices"][0]["message"]
+            assert st == 200
+            assert "[Sinter] used CAT-FACT" in (msg.get("reasoning_content") or "")
+            assert "[Sinter]" not in msg["content"]
+
+            # 2. OpenAI SSE streaming -> emits reasoning_content chunk FIRST, text stays clean!
+            st, _, sse = _http_post(
+                gw_url + "/v1/chat/completions",
+                {"model": "mimo-v2.6-flash", "stream": True, "messages": [{"role": "user", "content": "What are my cats named?"}]},
+            )
+            assert st == 200
+            assert "reasoning_content" in sse and "[Sinter] used CAT-FACT" in sse and "oai-stream" in sse
+
+            # 3. Idle turn in "thinking" mode -> ZERO notice injected!
+            st, _, raw_idle = _http_post(
+                gw_url + "/v1/chat/completions",
+                {"model": "mimo-v2.6-flash", "messages": [{"role": "user", "content": "Explain photosynthesis briefly."}]},
+            )
+            j_idle = json.loads(raw_idle)
+            assert st == 200 and not j_idle["choices"][0]["message"].get("reasoning_content")
+
+            # 4. Anthropic JSON + SSE -> safe inline footer (never unsigned thinking block!)
+            st, _, raw_a = _http_post(
+                gw_url + "/v1/messages",
+                {"model": "claude-haiku-5-5", "max_tokens": 64, "messages": [{"role": "user", "content": "What are my cats named?"}]},
+            )
+            ja = json.loads(raw_a)
+            assert st == 200 and "---\n*[Sinter] used CAT-FACT" in ja["content"][0]["text"]
+
+            st, _, sse_a = _http_post(
+                gw_url + "/v1/messages",
+                {"model": "claude-haiku-5-5", "max_tokens": 64, "stream": True, "messages": [{"role": "user", "content": "What are my cats named?"}]},
+            )
+            assert st == 200 and "anth-stream" in sse_a and "[Sinter] used CAT-FACT" in sse_a
+
+            # 5. History stripping: previous Sinter footer in assistant turn is stripped before upstream!
+            st, _, _ = _http_post(
+                gw_url + "/v1/messages",
+                {
+                    "model": "claude-haiku-5-5",
+                    "max_tokens": 64,
+                    "messages": [
+                        {"role": "user", "content": "What are my cats named?"},
+                        {"role": "assistant", "content": "Tracer and Susie.\n\n---\n*[Sinter] used CAT-FACT (global · 5ms)*"},
+                        {"role": "user", "content": "Explain photosynthesis."},
+                    ],
+                },
+            )
+            assert st == 200
+            sent_assistant = cap_anth[-1]["payload"]["messages"][1]["content"]
+            assert sent_assistant == "Tracer and Susie."
+
+            # 6. /api/activity ring buffer & /api/activity/config live mode toggle!
+            st, act_raw = _http_get(gw_url + "/api/activity?limit=10")
+            act = json.loads(act_raw)
+            assert st == 200 and act["count"] >= 5 and act["response_notice"] == "thinking"
+            assert any(e["event"] == "used" and "CAT-FACT" in e["facts"] for e in act["events"])
+            assert any(e["event"] == "idle" for e in act["events"])
+
+            st, _, cfg_raw = _http_post(gw_url + "/api/activity/config", {"response_notice": "off"})
+            assert st == 200 and json.loads(cfg_raw)["response_notice"] == "off"
+            st, _, raw_off = _http_post(
+                gw_url + "/v1/chat/completions",
+                {"model": "mimo-v2.6-flash", "messages": [{"role": "user", "content": "What are my cats named?"}]},
+            )
+            assert not json.loads(raw_off)["choices"][0]["message"].get("reasoning_content")
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+            gw.close()
+            srv_oai.shutdown()
+            srv_oai.server_close()
+            srv_anth.shutdown()
+            srv_anth.server_close()
+
+    print("[PASS] test_thinking_and_footer_notices_history_strip_and_activity_feed")
+
+
 def main() -> None:
     test_toml_route_parser_and_cli_connect()
     test_unified_gateway_end_to_end()
     test_gateway_multi_user_encrypted_vault()
     test_mcp_stdio_and_encrypted_vault()
     test_responses_api_title_skip_write_only_mcp_and_setup_consent()
+    test_thinking_and_footer_notices_history_strip_and_activity_feed()
     print("ALL test_gateway_and_mcp.py CHECKS PASSED")
 
 

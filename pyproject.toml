@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sinter-memory"
-version = "0.4.0"
+version = "0.4.1"
 description = "Zero-dreaming, serving-agnostic tri-mode attention memory & skills for LLMs (PyTorch/HF, vLLM/SGLang, and C99/llama.cpp)."
 readme = "README.md"
 license = { text = "Apache-2.0" }

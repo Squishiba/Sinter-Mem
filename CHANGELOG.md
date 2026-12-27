@@ -2,6 +2,20 @@
 
 All notable changes to **Sinter (`sinter-memory`)** are documented in this file.
 
+## v0.4.1 — Collapsible Thinking Notices, Live Activity Feed & `sinter watch`
+
+### Live In-Chat Visibility (`gateway.py`, `proxy.py`)
+- Added **`response_notice`** (`"thinking"` default, `"thinking_always"`, `"footer"`, `"off"`) in `sinter.toml` and live via `POST /api/activity/config`:
+  - **OpenAI Chat Completions (`/v1/chat/completions`, JSON & SSE):** injects `[Sinter] used <IDs> (<project> · <ms>)` directly into the collapsible **`reasoning_content` (Thinking)** block so chat harnesses (OpenCode, Paseo, Open WebUI) display memory activity inside Thinking without touching the assistant's reply text.
+  - **Anthropic (`/v1/messages`) & OpenAI Responses (`/v1/responses`):** safely falls back to a subtle 1-line inline footer (skipped automatically on tool-call turns) so Anthropic's cryptographic `thinking` signatures are never broken.
+  - Added **`strip_sinter_notices`** in `proxy.py` to strip previous Sinter footers from assistant history before forwarding upstream so the model never sees or mimics them.
+- Silent on idle turns by default (`thinking_always` reports `idle · 0 extra tokens` when verifying setup).
+
+### Live Gateway Activity Feed & `sinter watch` (`gateway.py`, `demo/index.html`, `cli.py`)
+- Added thread-safe **`ActivityFeed`** ring buffer + SSE pub/sub (`GET /api/activity`, `GET /api/activity/stream`, `POST /api/activity/config`) with multi-user vault isolation.
+- Added a collapsible **Live Gateway Activity** drawer + live `Chat Notice` selector right inside the Windows 98 UI status bar (hidden in standalone non-gateway mode, pulses green on memory fire, auto-refreshes `fire_count`).
+- Added **`sinter watch`** CLI subcommand for live terminal activity streaming.
+
 ## v0.4.0 — Unified Gateway, Thin MCP Server & Hosted-Model Support
 
 ### Unified Gateway & `sinter` CLI (`gateway.py`, `cli.py`)

@@ -204,6 +204,56 @@
   }
   .stat-pill.grow { flex: 1; min-width: 90px; }
   .stat-pill b { font-family: var(--mono); font-weight: bold; color: #000080; }
+  .activity-btn {
+    font-family: var(--sans); font-size: 12.5px; font-weight: bold;
+    padding: 1px 8px; min-height: 22px; cursor: pointer;
+    background: var(--face); color: #000000;
+    border-top: 2px solid #ffffff; border-left: 2px solid #ffffff;
+    border-right: 2px solid #404040; border-bottom: 2px solid #404040;
+    display: none; align-items: center; gap: 5px; white-space: nowrap;
+  }
+  .activity-btn:active, .activity-btn.open {
+    border-top: 2px solid #404040; border-left: 2px solid #404040;
+    border-right: 2px solid #ffffff; border-bottom: 2px solid #ffffff;
+  }
+  .activity-btn.pulse { background: #d4f7d4; color: #005000; }
+  .activity-drawer {
+    display: none; flex-direction: column; flex-shrink: 0;
+    margin: 0 8px 4px 8px; padding: 6px;
+    background: var(--face);
+    border-top: 2px solid #ffffff; border-left: 2px solid #ffffff;
+    border-right: 2px solid #404040; border-bottom: 2px solid #404040;
+  }
+  .activity-drawer.open { display: flex; }
+  .activity-head {
+    display: flex; align-items: center; justify-content: space-between;
+    flex-wrap: wrap; gap: 8px; margin-bottom: 5px;
+    font-family: var(--sans); font-size: 13px; font-weight: bold;
+  }
+  .activity-controls { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-weight: normal; }
+  .activity-controls select {
+    font-family: var(--sans); font-size: 12.5px; padding: 2px 6px;
+    background: #ffffff; color: #000000;
+    border-top: 2px solid #808080; border-left: 2px solid #808080;
+    border-right: 2px solid #ffffff; border-bottom: 2px solid #ffffff;
+  }
+  .activity-list {
+    max-height: 185px; overflow-y: auto; background: #ffffff;
+    border-top: 2px solid #808080; border-left: 2px solid #808080;
+    border-right: 2px solid #ffffff; border-bottom: 2px solid #ffffff;
+    padding: 4px 6px; font-family: var(--mono); font-size: 12.5px; line-height: 1.5;
+  }
+  .act-row { display: flex; align-items: baseline; gap: 8px; padding: 2px 0; border-bottom: 1px dotted #d4d0c8; flex-wrap: wrap; }
+  .act-row:last-child { border-bottom: none; }
+  .act-tag { display: inline-block; padding: 0 5px; font-weight: bold; font-size: 11px; color: #ffffff; }
+  .act-tag.used { background: #007000; }
+  .act-tag.minted { background: #000080; }
+  .act-tag.idle { background: #666666; }
+  .act-tag.skipped { background: #999999; }
+  .act-ts { color: #555555; }
+  .act-mod { font-weight: bold; color: #000080; }
+  .act-ids { color: #005a00; font-weight: bold; }
+  .act-meta { color: #555555; margin-left: auto; }
 
   /* Progressive Disclosure Visibility */
   body:not(.advanced-mode) .adv-only { display: none !important; }
@@ -1554,9 +1604,31 @@
     </section>
     </div> <!-- /.win98-tab-body -->
 
+    <!-- Collapsible Live Gateway Activity Feed (collapsed by default) -->
+    <div class="activity-drawer" id="activityDrawer" aria-label="Live Sinter Gateway Activity">
+      <div class="activity-head">
+        <span>Live Gateway Activity</span>
+        <div class="activity-controls">
+          <label for="activityNoticeSel">Chat Notice:</label>
+          <select id="activityNoticeSel">
+            <option value="thinking">Thinking (collapsible)</option>
+            <option value="thinking_always">Thinking + Idle</option>
+            <option value="footer">Inline Footer</option>
+            <option value="off">Off</option>
+          </select>
+          <button type="button" class="win98-btn" id="activityClearBtn" style="min-height:24px;padding:1px 8px;font-size:12px;">Clear</button>
+          <button type="button" class="win98-btn" id="activityHideBtn" style="min-height:24px;padding:1px 8px;font-size:12px;">Hide</button>
+        </div>
+      </div>
+      <div class="activity-list" id="activityList">
+        <div class="act-row"><span class="act-ts">Waiting for requests through Sinter Gateway...</span></div>
+      </div>
+    </div>
+
     <!-- Classic Win98 Bottom Status Bar -->
     <div class="win98-statusbar" role="status">
       <div class="stat-pill grow">Ready</div>
+      <button type="button" class="activity-btn" id="activityToggleBtn" title="Toggle live Sinter gateway activity feed">Activity: <b id="activityCount">0</b></button>
       <div class="stat-pill">Extra tok: <b id="statExtra">0</b></div>
       <div class="stat-pill">OFF/ON: <b id="statOff">-</b>/<b id="statOn">-</b> tok/s</div>
       <div class="stat-pill">Bank: <b id="statLessons">0</b></div>
@@ -3213,6 +3285,132 @@ if (urlTab === "lab" || urlTab === "db") {
 }
 requestAnimationFrame(cinemaLoop);
 
+/* Live Gateway Activity Feed & Chat Notice Toggle */
+let activityEvents = [];
+let activityEs = null;
+let activityRefreshTimer = null;
+
+function formatActTime(ts) {
+  try {
+    const d = new Date((ts || 0) * 1000);
+    return d.toTimeString().slice(0, 8);
+  } catch (_) {
+    return "--:--:--";
+  }
+}
+
+function renderActivityFeed() {
+  const list = $("activityList");
+  const cnt = $("activityCount");
+  if (cnt) cnt.textContent = String(activityEvents.length);
+  if (!list) return;
+  if (!activityEvents.length) {
+    list.innerHTML = `<div class="act-row"><span class="act-ts">No gateway requests recorded yet. Chat in OpenCode/Paseo to watch memories fire live.</span></div>`;
+    return;
+  }
+  const rows = activityEvents.slice(-60).reverse().map((ev) => {
+    const kind = (ev.event || "idle").toLowerCase();
+    const label = kind === "used" ? "USED" : (kind === "minted" ? "MINT" : (kind === "skipped" ? "SKIP" : "IDLE"));
+    const ids = [].concat(ev.behaviors || [], ev.facts || [], ev.skills || []);
+    const detail = ids.length
+      ? `<span class="act-ids">${esc(ids.join(", "))}</span>`
+      : (kind === "skipped" ? `<span class="act-ts">internal utility</span>` : `<span class="act-ts">0 extra tokens</span>`);
+    const ms = Number.isFinite(ev.latency_ms) ? `${ev.latency_ms.toFixed(1)}ms` : "";
+    return `<div class="act-row">`
+      + `<span class="act-ts">[${esc(formatActTime(ev.ts))}]</span>`
+      + `<span class="act-tag ${esc(kind)}">${label}</span>`
+      + `<span class="act-mod">${esc(ev.model || ev.backend || "")}</span>`
+      + `<span class="act-ts">[${esc(ev.project || "global")}]</span>`
+      + detail
+      + `<span class="act-meta">${esc(ms)}</span>`
+      + `</div>`;
+  });
+  list.innerHTML = rows.join("");
+}
+
+function pushActivityEvent(ev) {
+  if (!ev || typeof ev !== "object") return;
+  if (ev.seq && activityEvents.some((x) => x.seq === ev.seq)) return;
+  activityEvents.push(ev);
+  if (activityEvents.length > 100) activityEvents = activityEvents.slice(-100);
+  renderActivityFeed();
+  if (ev.event === "used" || ev.event === "minted") {
+    const btn = $("activityToggleBtn");
+    if (btn) {
+      btn.classList.add("pulse");
+      setTimeout(() => btn.classList.remove("pulse"), 1400);
+    }
+    if (currentTab === "db") {
+      clearTimeout(activityRefreshTimer);
+      activityRefreshTimer = setTimeout(() => { loadDbLessons(); }, 350);
+    }
+  }
+}
+
+async function initActivityFeed() {
+  const btn = $("activityToggleBtn");
+  const drawer = $("activityDrawer");
+  const sel = $("activityNoticeSel");
+  if (!btn || !drawer) return;
+  if (activityEs) {
+    try { activityEs.close(); } catch (_) {}
+    activityEs = null;
+  }
+  try {
+    const res = await apiFetch("/api/activity?limit=50");
+    if (!res.ok) return;
+    const data = await res.json();
+    btn.style.display = "inline-flex";
+    activityEvents = Array.isArray(data.events) ? data.events : [];
+    if (sel && data.response_notice) sel.value = data.response_notice;
+    renderActivityFeed();
+
+    let streamUrl = "/api/activity/stream";
+    const tok = _readSessionToken();
+    if (multiUserMode && tok) streamUrl += "?token=" + encodeURIComponent(tok);
+    if (typeof EventSource !== "undefined") {
+      activityEs = new EventSource(streamUrl);
+      activityEs.onmessage = (e) => {
+        try { pushActivityEvent(JSON.parse(e.data)); } catch (_) {}
+      };
+    }
+  } catch (_) {}
+}
+
+if ($("activityToggleBtn")) {
+  $("activityToggleBtn").onclick = () => {
+    const open = $("activityDrawer").classList.toggle("open");
+    $("activityToggleBtn").classList.toggle("open", open);
+  };
+}
+if ($("activityHideBtn")) {
+  $("activityHideBtn").onclick = () => {
+    $("activityDrawer").classList.remove("open");
+    if ($("activityToggleBtn")) $("activityToggleBtn").classList.remove("open");
+  };
+}
+if ($("activityClearBtn")) {
+  $("activityClearBtn").onclick = () => {
+    activityEvents = [];
+    renderActivityFeed();
+  };
+}
+if ($("activityNoticeSel")) {
+  $("activityNoticeSel").onchange = async (e) => {
+    try {
+      const res = await apiFetch("/api/activity/config", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ response_notice: e.target.value }),
+      });
+      if (!res.ok) throw new Error("failed to update notice mode");
+      showDbToast("Chat notice set to: " + e.target.value, false);
+    } catch (err) {
+      showDbToast("Notice error: " + err.message, true);
+    }
+  };
+}
+
 (async () => {
   try {
     const [stRes, gsRes] = await Promise.all([fetch("/api/state"), fetch("/api/guided_steps")]);
@@ -3229,9 +3427,12 @@ requestAnimationFrame(cinemaLoop);
       const saved = _readSessionToken();
       if (saved) {
         await unlockVaultWithToken(saved);
+        await initActivityFeed();
       } else {
         showVaultLogon("");
       }
+    } else {
+      await initActivityFeed();
     }
   } catch (err) {
     console.error("Failed to fetch initial state:", err);

@@ -774,6 +774,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_mcp.add_argument("--embed-local-only", action="store_true", help="Never contact HuggingFace Hub for embedder")
     p_mcp.add_argument("--write-only", action="store_true", help="Hide sinter_recall when Gateway already injects memories")
 
+    # sinter watch
+    p_watch = sub.add_parser("watch", help="Stream live Sinter Gateway activity in your terminal.")
+    p_watch.add_argument("--url", default="http://127.0.0.1:8770", help="Sinter Gateway base URL")
+    p_watch.add_argument("--token-env", default="SINTER_TOKEN", help="Optional vault token env var")
+
     # sinter connect
     p_conn = sub.add_parser("connect", help="Print copy-paste setup snippets for any AI harness.")
     p_conn.add_argument("harness", choices=SUPPORTED_HARNESSES, help="Target harness")
@@ -831,6 +836,40 @@ def main(argv: Sequence[str] | None = None) -> int:
         env = build_wrap_env(gateway_url=args.url, project=project)
         res = subprocess.run(cmd, env=env)
         return int(res.returncode)
+
+    if args.command == "watch":
+        base = args.url.rstrip("/")
+        stream_url = f"{base}/api/activity/stream"
+        tok = os.environ.get(args.token_env, "").strip()
+        hdrs = {"Accept": "text/event-stream"}
+        if tok:
+            hdrs["X-Sinter-Token"] = tok
+        req = urllib.request.Request(stream_url, headers=hdrs, method="GET")
+        print(f"Watching Sinter Gateway activity at {stream_url} (Ctrl-C to stop)...", flush=True)
+        try:
+            with urllib.request.urlopen(req, timeout=None) as resp:
+                while True:
+                    line = resp.readline()
+                    if not line:
+                        break
+                    s = line.decode("utf-8", "ignore").strip()
+                    if not s.startswith("data:"):
+                        continue
+                    try:
+                        ev = json.loads(s[5:].strip())
+                    except Exception:
+                        continue
+                    ts = time.strftime("%H:%M:%S", time.localtime(ev.get("ts", time.time())))
+                    kind = str(ev.get("event", "idle")).upper()
+                    mod = ev.get("model") or ev.get("backend") or ""
+                    proj = ev.get("project") or "global"
+                    ids = list(ev.get("behaviors") or []) + list(ev.get("facts") or []) + list(ev.get("skills") or [])
+                    detail = ", ".join(ids) if ids else ("0 extra tokens" if kind == "IDLE" else kind.lower())
+                    ms = f"{float(ev.get('latency_ms', 0.0)):.1f}ms"
+                    print(f"[{ts}] {kind:4s}  {mod:28s} [{proj}]  {detail}  ({ms})", flush=True)
+        except KeyboardInterrupt:
+            pass
+        return 0
 
     if args.command == "connect":
         print(
