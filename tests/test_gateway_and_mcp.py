@@ -304,7 +304,9 @@ def test_unified_gateway_end_to_end() -> None:
             assert "BASH-RULE" in hdrs["X-Sinter-Active-Behaviors"]
             # BASH-RULE went to vllm_xargs.attn_memory (0 extra prompt tokens on user tail!)
             p_loc = cap_local[-1]["payload"]
-            assert p_loc["vllm_xargs"]["attn_memory"]["ids"] == ["aa" * 32]
+            am_raw = p_loc["vllm_xargs"]["attn_memory"]
+            assert isinstance(am_raw, str) and len(am_raw) <= 4096
+            assert json.loads(am_raw)["ids"] == ["aa" * 32]
             assert "set -euo pipefail" not in json.dumps(p_loc["messages"])
 
             # 4. Same prompt sent to hosted OpenAI (gpt-5) via /p/sinter -> AUTO cache-safe text!

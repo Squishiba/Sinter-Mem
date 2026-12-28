@@ -197,7 +197,9 @@ def test_proxy_end_to_end() -> None:
             assert st == 200
             assert hdrs["X-Sinter-Project"] == "sinter"
             assert set(hdrs["X-Sinter-Active-Behaviors"].split(",")) == {"SC2-31", "SC2-51"}
-            am = captured[-1]["vllm_xargs"]["attn_memory"]
+            am_raw = captured[-1]["vllm_xargs"]["attn_memory"]
+            assert isinstance(am_raw, str) and len(am_raw) <= 4096
+            am = json.loads(am_raw)
             assert am["layer"] == 19
             assert set(am["ids"]) == {"11" * 32, "22" * 32}
             expected_gain = round(2.0 - 0.5 * math.log(2.0), 6)

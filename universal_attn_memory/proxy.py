@@ -780,16 +780,22 @@ class SinterOpenAIProxy:
                         fired_ids.append(ls.lesson_id)
 
             if artifact_ids:
-                agc_shift = -0.5 * math.log(len(artifact_ids)) if len(artifact_ids) >= 2 else 0.0
-                base_gain = sum(gains) / float(len(gains))
+                # Enforce vLLM qc_contract wire schema: 1-4 distinct lowercase SHA256 IDs
+                # serialized as a compact JSON string inside vllm_xargs["attn_memory"].
+                dedup_ids = list(dict.fromkeys(str(i).strip().lower() for i in artifact_ids if str(i).strip()))[:4]
+                agc_shift = -0.5 * math.log(len(dedup_ids)) if len(dedup_ids) >= 2 else 0.0
+                base_gain = sum(gains[:len(dedup_ids)]) / float(len(dedup_ids))
                 xargs = dict(out_payload.get("vllm_xargs") or {})
-                xargs["attn_memory"] = {
-                    "layer": int(self.config.layer_id),
-                    "ids": artifact_ids,
-                    "gain": round(base_gain + agc_shift, 6),
-                    "rope": "nope",
-                    "scope": "gen",
-                }
+                xargs["attn_memory"] = json.dumps(
+                    {
+                        "layer": int(self.config.layer_id),
+                        "ids": dedup_ids,
+                        "gain": round(base_gain + agc_shift, 6),
+                        "rope": "nope",
+                        "scope": "gen",
+                    },
+                    separators=(",", ":"),
+                )
                 out_payload["vllm_xargs"] = xargs
 
             if fallback_rules:
