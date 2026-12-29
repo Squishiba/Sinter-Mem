@@ -2094,8 +2094,16 @@ class ContinuousModeController:
         *,
         scope: str | None = None,
         api_format: str = "openai",
+        is_tool_continuation: bool = False,
     ) -> dict[str, Any]:
-        """Run one continuous proxy turn across all mounted Persona Cores (weighted mix + Adaptive Margin recall)."""
+        """Run one continuous proxy turn across all mounted Persona Cores (weighted mix + Adaptive Margin recall).
+
+        When ``is_tool_continuation=True`` (a request ending in OpenAI ``tool`` or
+        Anthropic ``tool_result`` messages mid-turn), runs the exact same deterministic
+        stride trim on ``payload["messages"]`` WITHOUT advancing decay, graduating,
+        recalling, or injecting — keeping the upstream prefix byte-identical across
+        every tool-call round of the same turn so KV prefix caching stays hot!
+        """
         with self._lock:
             self._load_state_locked()
             sc = self._norm_scope(scope)
@@ -2112,6 +2120,36 @@ class ContinuousModeController:
 
             mounted = self._active_cores_locked(sc)
             primary = self._primary_core_locked(sc)
+            recent_k = self._effective_window_turns()
+            stride = self._effective_trim_stride()
+            trim_old = self._effective_trim_graduated()
+
+            if is_tool_continuation:
+                trimmed_count = 0
+                msgs = payload.get("messages")
+                if trim_old and isinstance(msgs, list) and len(msgs) > recent_k + 1:
+                    turn_units = _group_completed_turn_units(msgs)
+                    overflow = len(turn_units) - recent_k
+                    if overflow >= stride:
+                        trim_units_n = (overflow // stride) * stride
+                        drop_indices: set[int] = set()
+                        for span in turn_units[:trim_units_n]:
+                            drop_indices.update(span)
+                        if drop_indices:
+                            payload["messages"] = [m for j, m in enumerate(msgs) if j not in drop_indices]
+                            trimmed_count = len(drop_indices)
+                return {
+                    "active": True,
+                    "block": "",
+                    "recalled_ids": [],
+                    "active_cores": [f"{c['name']}:{c['weight']:.2f}" for c in mounted],
+                    "graduated": 0,
+                    "trimmed": trimmed_count,
+                    "turn": int(self._ensure_session_locked(primary).pad.turn_counter.item()),
+                    "availability": 0.0,
+                    "trim_only": True,
+                }
+
             prim_sess = self._ensure_session_locked(primary)
 
             # Advance smooth decay clock gently on every mounted core
@@ -2124,9 +2162,6 @@ class ContinuousModeController:
             #    Each unit is atomic: [human user msg, tool calls/results..., final assistant reply],
             #    so tool-heavy agentic turns graduate & trim cleanly with ZERO orphaned tool messages,
             #    in stride batches of trim_stride to preserve upstream KV prefix caching!
-            recent_k = self._effective_window_turns()
-            stride = self._effective_trim_stride()
-            trim_old = self._effective_trim_graduated()
             gh_by_scope: dict[str, list[str]] = dict(self._state.get("graduated_hashes_by_scope") or {})
             graduated_hashes: list[str] = list(gh_by_scope.get(sc) or [])
             grad_set = set(graduated_hashes)

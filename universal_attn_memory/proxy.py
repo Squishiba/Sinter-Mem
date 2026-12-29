@@ -878,15 +878,16 @@ class SinterOpenAIProxy:
                         lines.append(f"- {ls.rule}")
                     dynamic_blocks.append("\n".join(lines))
 
-        cont_meta: dict[str, Any] = {"active": False, "block": "", "recalled_ids": [], "graduated": 0, "trimmed": 0, "turn": 0}
-        if not is_tool_cont and user_text:
+        cont_meta: dict[str, Any] = {"active": False, "block": "", "recalled_ids": [], "active_cores": [], "graduated": 0, "trimmed": 0, "turn": 0}
+        if is_tool_cont or user_text:
             cont_meta = self.continuous.augment_proxy_turn(
                 out_payload,
                 user_text,
                 scope=project_id,
                 api_format=api_format,
+                is_tool_continuation=is_tool_cont,
             )
-            if cont_meta.get("block"):
+            if (not is_tool_cont) and cont_meta.get("block"):
                 dynamic_blocks.append(str(cont_meta["block"]))
 
         if eff_inj_mode == "cache_safe":
@@ -928,6 +929,8 @@ class SinterOpenAIProxy:
         }
         if cont_meta.get("graduated"):
             diag_headers["X-Sinter-Continuous-Graduated"] = str(cont_meta["graduated"])
+        if cont_meta.get("trimmed"):
+            diag_headers["X-Sinter-Continuous-Trimmed"] = str(cont_meta["trimmed"])
         if is_tool_cont:
             diag_headers["X-Sinter-Skipped"] = "tool_continuation"
         if user_session is not None:

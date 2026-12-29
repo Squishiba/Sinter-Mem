@@ -36,6 +36,8 @@ from universal_attn_memory import (
     SinterDualCodec,
     SinterDualCodecEmbedder,
     SinterMCPServer,
+    SinterOpenAIProxy,
+    SinterProxyConfig,
     StoredLesson,
     create_gateway_server,
     parse_continuous_command,
@@ -712,6 +714,93 @@ def test_persona_cores_stacking_mixing_cloning_and_isolation() -> None:
     print("[PASS] test_persona_cores_stacking_mixing_cloning_and_isolation")
 
 
+def test_tool_continuation_rounds_keep_identical_trimmed_prefix() -> None:
+    """Verify Round 1 (user) -> Round 2 (tool result) -> Round 3 (tool result) trim identically on OpenAI & Anthropic."""
+    with tempfile.TemporaryDirectory() as tmp:
+        db_path = str(pathlib.Path(tmp) / "sinter.db")
+        proxy = SinterOpenAIProxy(
+            SinterProxyConfig(
+                upstream_url="http://127.0.0.1:9",
+                db_path=db_path,
+                hosted_mode=True,
+                router_mode="keyword",
+                continuous_default_enabled=True,
+                continuous_recent_window=2,
+                continuous_trim_stride=2,
+            )
+        )
+        try:
+            # --- OpenAI multi-round mind turn ---
+            base_history = [
+                {"role": "system", "content": "You are a Worldbox mind."},
+                {"role": "user", "content": "Status: tick 10 wood=5"},
+                {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "chop", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": "c1", "content": "wood=6"},
+                {"role": "assistant", "content": "Chopped wood."},
+                {"role": "user", "content": "Status: tick 20 stone=2"},
+                {"role": "assistant", "content": "Idle."},
+                {"role": "user", "content": "Status: tick 30 food=9"},
+                {"role": "assistant", "content": "Exploring."},
+                {"role": "user", "content": "Status: tick 40"},
+                {"role": "assistant", "content": "Resting."},
+                {"role": "user", "content": "Status: tick 50 build shelter"},
+            ]
+            out_r1, h_r1 = proxy.prepare_request({"model": "m", "messages": list(base_history)}, {}, api_format="openai")
+            assert h_r1["X-Sinter-Continuous"] == "on"
+            assert int(h_r1["X-Sinter-Continuous-Trimmed"]) == 6  # Turn 1 (4 msgs) + Turn 2 (2 msgs)
+            turn_after_r1 = proxy.continuous.status_dict()["pad"]["turn"]
+            anc_after_r1 = proxy.continuous.status_dict()["pad"]["num_anchors"]
+
+            r2_in = list(base_history) + [
+                {"role": "assistant", "content": "", "tool_calls": [{"id": "c2", "type": "function", "function": {"name": "scan", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": "c2", "content": "clearing north"},
+            ]
+            out_r2, h_r2 = proxy.prepare_request({"model": "m", "messages": r2_in}, {}, api_format="openai")
+            assert h_r2["X-Sinter-Skipped"] == "tool_continuation"
+            assert int(h_r2["X-Sinter-Continuous-Trimmed"]) == 6
+            assert proxy.continuous.status_dict()["pad"]["turn"] == turn_after_r1, "Tool continuation must NOT advance decay clock"
+            assert proxy.continuous.status_dict()["pad"]["num_anchors"] == anc_after_r1, "Tool continuation must NOT graduate again"
+            # Prefix up to current user msg is identical to Round 1's trimmed history!
+            assert out_r2["messages"][: len(out_r1["messages"]) - 1] == out_r1["messages"][:-1]
+
+            r3_in = list(r2_in) + [
+                {"role": "assistant", "content": "", "tool_calls": [{"id": "c3", "type": "function", "function": {"name": "build", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": "c3", "content": "built"},
+            ]
+            out_r3, h_r3 = proxy.prepare_request({"model": "m", "messages": r3_in}, {}, api_format="openai")
+            assert int(h_r3["X-Sinter-Continuous-Trimmed"]) == 6
+            # Entire Round 2 message array is a byte-exact prefix of Round 3!
+            assert out_r3["messages"][: len(out_r2["messages"])] == out_r2["messages"]
+
+            # --- Anthropic multi-round mind turn (role="user" tool_result) ---
+            anth_r1 = [
+                {"role": "user", "content": "Status: tick 100"},
+                {"role": "assistant", "content": [{"type": "tool_use", "id": "a1", "name": "look", "input": {}}]},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "a1", "content": "river"}]},
+                {"role": "assistant", "content": [{"type": "text", "text": "Saw river."}]},
+                {"role": "user", "content": "Status: tick 110"},
+                {"role": "assistant", "content": [{"type": "text", "text": "Walking."}]},
+                {"role": "user", "content": "Status: tick 120"},
+                {"role": "assistant", "content": [{"type": "text", "text": "Fishing."}]},
+                {"role": "user", "content": "Status: tick 130"},
+                {"role": "assistant", "content": [{"type": "text", "text": "Cooking."}]},
+                {"role": "user", "content": "Status: tick 140 plan camp"},
+            ]
+            a_out1, ah1 = proxy.prepare_request({"model": "claude-x", "messages": list(anth_r1)}, {}, api_format="anthropic")
+            assert int(ah1["X-Sinter-Continuous-Trimmed"]) == 6
+            anth_r2 = list(anth_r1) + [
+                {"role": "assistant", "content": [{"type": "tool_use", "id": "a2", "name": "place_camp", "input": {}}]},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "a2", "content": "camp ok"}]},
+            ]
+            a_out2, ah2 = proxy.prepare_request({"model": "claude-x", "messages": anth_r2}, {}, api_format="anthropic")
+            assert ah2["X-Sinter-Skipped"] == "tool_continuation"
+            assert int(ah2["X-Sinter-Continuous-Trimmed"]) == 6
+            assert a_out2["messages"][: len(a_out1["messages"]) - 1] == a_out1["messages"][:-1]
+        finally:
+            proxy.close()
+    print("[PASS] test_tool_continuation_rounds_keep_identical_trimmed_prefix")
+
+
 if __name__ == "__main__":
     test_continuous_fade_reheat_core_and_supersession()
     test_adaptive_margin_prevents_entity_bleed()
@@ -720,4 +809,5 @@ if __name__ == "__main__":
     test_universal_slash_command_gateway_proxy_and_mcp()
     test_stride_cache_friendly_trim_tool_safety_and_dim_migration()
     test_persona_cores_stacking_mixing_cloning_and_isolation()
+    test_tool_continuation_rounds_keep_identical_trimmed_prefix()
     print("\nALL_CONTINUOUS_SESSION_CPU_TESTS_PASSED")
