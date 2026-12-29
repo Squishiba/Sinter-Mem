@@ -827,19 +827,132 @@ def _msg_content_text(content: Any) -> str:
     return ""
 
 
-def _is_plain_text_msg(msg: dict[str, Any]) -> bool:
-    """True when a chat message is a plain user/assistant turn (not a tool call/result)."""
+def _is_tool_result_msg(msg: dict[str, Any]) -> bool:
+    """True when ``msg`` carries OpenAI ``tool`` or Anthropic ``tool_result`` blocks."""
     role = str(msg.get("role") or "")
-    if role not in ("user", "assistant"):
-        return False
-    if msg.get("tool_calls") or msg.get("function_call") or msg.get("tool_call_id"):
-        return False
+    if role == "tool" or msg.get("tool_call_id"):
+        return True
     content = msg.get("content")
     if isinstance(content, list):
         for blk in content:
-            if isinstance(blk, dict) and blk.get("type") in ("tool_use", "tool_result"):
-                return False
-    return True
+            if isinstance(blk, dict) and blk.get("type") == "tool_result":
+                return True
+    return False
+
+
+def _is_human_turn_start(msg: dict[str, Any]) -> bool:
+    """True when ``msg`` opens a new human/status user turn (not an Anthropic tool_result carrier)."""
+    return isinstance(msg, dict) and str(msg.get("role") or "") == "user" and not _is_tool_result_msg(msg)
+
+
+def _extract_tool_names_from_msg(msg: dict[str, Any]) -> list[str]:
+    names: list[str] = []
+    tcs = msg.get("tool_calls")
+    if isinstance(tcs, list):
+        for tc in tcs:
+            if isinstance(tc, dict):
+                fn = tc.get("function")
+                nm = fn.get("name") if isinstance(fn, dict) else tc.get("name")
+                if nm:
+                    names.append(str(nm))
+    fc = msg.get("function_call")
+    if isinstance(fc, dict) and fc.get("name"):
+        names.append(str(fc["name"]))
+    content = msg.get("content")
+    if isinstance(content, list):
+        for blk in content:
+            if isinstance(blk, dict) and blk.get("type") == "tool_use" and blk.get("name"):
+                names.append(str(blk["name"]))
+    return names
+
+
+def _group_completed_turn_units(msgs: list[Any]) -> list[list[int]]:
+    """Group completed conversation turns as atomic index spans:
+    ``[human_user_msg, assistant(tool_calls/text), tool_results..., final_assistant_reply]``.
+
+    - System/developer messages are never included in any turn span.
+    - Anthropic ``role="user"`` messages carrying ``tool_result`` blocks stay attached to
+      their parent turn so ``tool_use``/``tool_result`` pairs are NEVER split or orphaned.
+    - The final/active turn (containing the current prompt at ``msgs[-1]``) is never included.
+    """
+    n = len(msgs)
+    if n < 2:
+        return []
+    # Find the index of the latest human user turn start (current active prompt)
+    last_human_idx = -1
+    for idx in range(n - 1, -1, -1):
+        if _is_human_turn_start(msgs[idx]):
+            last_human_idx = idx
+            break
+    if last_human_idx <= 0:
+        return []
+
+    units: list[list[int]] = []
+    cur: list[int] = []
+    for idx in range(0, last_human_idx):
+        m = msgs[idx]
+        if not isinstance(m, dict):
+            continue
+        role = str(m.get("role") or "")
+        if role in ("system", "developer"):
+            if cur:
+                if any(str(msgs[j].get("role") or "") == "assistant" for j in cur):
+                    units.append(cur)
+                cur = []
+            continue
+        if _is_human_turn_start(m):
+            if cur and any(str(msgs[j].get("role") or "") == "assistant" for j in cur):
+                units.append(cur)
+            cur = [idx]
+        elif cur:
+            # Attach assistant tool calls, tool outputs, Anthropic tool_result user msgs, and final reply atomically
+            cur.append(idx)
+
+    if cur and any(str(msgs[j].get("role") or "") == "assistant" for j in cur):
+        units.append(cur)
+    return units
+
+
+def _format_graduated_turn_unit(
+    msgs: list[Any],
+    unit_indices: list[int],
+    *,
+    max_chars: int = 320,
+) -> str:
+    """Summarize one atomic turn unit (user prompt + optional tools used + final assistant reply)."""
+    u_txt = _msg_content_text(msgs[unit_indices[0]].get("content")).strip()
+    tool_names: list[str] = []
+    seen_tools: set[str] = set()
+    final_a_txt = ""
+    for j in unit_indices[1:]:
+        m = msgs[j]
+        if not isinstance(m, dict):
+            continue
+        for tn in _extract_tool_names_from_msg(m):
+            if tn not in seen_tools:
+                seen_tools.add(tn)
+                tool_names.append(tn)
+        if str(m.get("role") or "") == "assistant":
+            at = _msg_content_text(m.get("content")).strip()
+            if at:
+                final_a_txt = at
+    if not u_txt and not final_a_txt and not tool_names:
+        return ""
+    u_clean = " ".join(u_txt.split())
+    a_clean = " ".join(final_a_txt.split())
+    t_str = (", ".join(tool_names[:6]) + ("…" if len(tool_names) > 6 else "")) if tool_names else ""
+    overhead = 40 + (len(t_str) + 10 if t_str else 0)
+    half = max(44, (max_chars - overhead) // 2)
+    if len(u_clean) > half:
+        u_clean = u_clean[: half - 1].rstrip() + "…"
+    if len(a_clean) > half:
+        a_clean = a_clean[: half - 1].rstrip() + "…"
+    parts = [f"Earlier exchange — User: {u_clean}"]
+    if t_str:
+        parts.append(f"Tools: {t_str}")
+    if a_clean:
+        parts.append(f"Assistant: {a_clean}")
+    return " | ".join(parts)
 
 
 def format_continuous_wire_response(
@@ -977,7 +1090,7 @@ class ContinuousModeController:
             "recent_window_turns": None,
             "trim_stride": None,
             "trim_graduated_messages": None,
-            "graduated_hashes": [],
+            "graduated_hashes_by_scope": {},
         }
         self._sessions: dict[str, ContinuousSinterSession] = {}
         self._core_manifest_mtimes: dict[str, float] = {}
@@ -1118,7 +1231,16 @@ class ContinuousModeController:
                 self._state["trim_stride"] = (max(1, int(tst)) if tst is not None else None)
                 tgm = raw.get("trim_graduated_messages")
                 self._state["trim_graduated_messages"] = (bool(tgm) if tgm is not None else None)
-                self._state["graduated_hashes"] = list(raw.get("graduated_hashes") or [])[-512:]
+                gh_map_raw = raw.get("graduated_hashes_by_scope")
+                if isinstance(gh_map_raw, dict):
+                    self._state["graduated_hashes_by_scope"] = {
+                        str(k): list(v)[-512:] for k, v in gh_map_raw.items() if isinstance(v, list)
+                    }
+                elif isinstance(raw.get("graduated_hashes"), list):
+                    # Backward-compatible migration of legacy global graduated_hashes list
+                    self._state["graduated_hashes_by_scope"] = {
+                        "global": list(raw.get("graduated_hashes") or [])[-512:]
+                    }
                 self._state_mtime = mt
         except Exception:
             pass
@@ -1998,48 +2120,35 @@ class ContinuousModeController:
                 cs.pad.step_time_decay()
             turn = int(prim_sess.pad.turn_counter.item())
 
-            # 1. Smoothly graduate older user+assistant turn pairs into the PRIMARY write core.
-            #    Trim in stride batches of trim_stride to keep upstream KV prefix cache intact!
+            # 1. Smoothly graduate older COMPLETED TURN UNITS into the PRIMARY write core.
+            #    Each unit is atomic: [human user msg, tool calls/results..., final assistant reply],
+            #    so tool-heavy agentic turns graduate & trim cleanly with ZERO orphaned tool messages,
+            #    in stride batches of trim_stride to preserve upstream KV prefix caching!
             recent_k = self._effective_window_turns()
             stride = self._effective_trim_stride()
             trim_old = self._effective_trim_graduated()
-            graduated_hashes: list[str] = list(self._state.get("graduated_hashes") or [])
+            gh_by_scope: dict[str, list[str]] = dict(self._state.get("graduated_hashes_by_scope") or {})
+            graduated_hashes: list[str] = list(gh_by_scope.get(sc) or [])
             grad_set = set(graduated_hashes)
             graduated_count = 0
             trimmed_count = 0
 
             msgs = payload.get("messages")
-            if isinstance(msgs, list) and len(msgs) > 2 * recent_k + 1:
-                pairs: list[tuple[int, int]] = []
-                i = 0
-                limit = len(msgs) - 1
-                while i + 1 < limit:
-                    m_u = msgs[i]
-                    m_a = msgs[i + 1]
-                    if (
-                        isinstance(m_u, dict)
-                        and isinstance(m_a, dict)
-                        and m_u.get("role") == "user"
-                        and m_a.get("role") == "assistant"
-                        and _is_plain_text_msg(m_u)
-                        and _is_plain_text_msg(m_a)
-                    ):
-                        pairs.append((i, i + 1))
-                        i += 2
-                    else:
-                        i += 1
-
-                overflow = len(pairs) - recent_k
+            if isinstance(msgs, list) and len(msgs) > recent_k + 1:
+                turn_units = _group_completed_turn_units(msgs)
+                overflow = len(turn_units) - recent_k
                 if overflow > 0:
-                    trim_pairs_n = ((overflow // stride) * stride) if (trim_old and overflow >= stride) else 0
+                    trim_units_n = ((overflow // stride) * stride) if (trim_old and overflow >= stride) else 0
                     drop_indices: set[int] = set()
-                    for p_idx, (idx_u, idx_a) in enumerate(pairs[:overflow]):
-                        u_txt = _msg_content_text(msgs[idx_u].get("content"))
-                        a_txt = _msg_content_text(msgs[idx_a].get("content"))
-                        if not u_txt and not a_txt:
+                    for u_idx, span in enumerate(turn_units[:overflow]):
+                        ex_text = _format_graduated_turn_unit(
+                            msgs,
+                            span,
+                            max_chars=prim_sess.cfg.max_graduated_chars,
+                        )
+                        if not ex_text:
                             continue
-                        ex_text = _format_graduated_turn(u_txt, a_txt, max_chars=prim_sess.cfg.max_graduated_chars)
-                        h = hashlib.sha256(f"{primary}:{ex_text}".encode("utf-8")).hexdigest()[:16]
+                        h = hashlib.sha256(f"{sc}:{primary}:{ex_text}".encode("utf-8")).hexdigest()[:16]
                         if h not in grad_set:
                             prim_sess.remember(
                                 ex_text,
@@ -2050,15 +2159,15 @@ class ContinuousModeController:
                             grad_set.add(h)
                             graduated_hashes.append(h)
                             graduated_count += 1
-                        if p_idx < trim_pairs_n:
-                            drop_indices.add(idx_u)
-                            drop_indices.add(idx_a)
+                        if u_idx < trim_units_n:
+                            drop_indices.update(span)
 
                     if drop_indices:
                         payload["messages"] = [m for j, m in enumerate(msgs) if j not in drop_indices]
                         trimmed_count = len(drop_indices)
                     if graduated_count > 0:
-                        self._state["graduated_hashes"] = graduated_hashes[-512:]
+                        gh_by_scope[sc] = graduated_hashes[-512:]
+                        self._state["graduated_hashes_by_scope"] = gh_by_scope
                         self._save_state_locked()
 
             # 2. Multi-Core Weighted Recall + Cross-Core Adaptive Margin Gating!

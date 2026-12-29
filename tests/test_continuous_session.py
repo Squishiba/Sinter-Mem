@@ -535,28 +535,68 @@ def test_stride_cache_friendly_trim_tool_safety_and_dim_migration() -> None:
         assert m3["graduated"] == 1 and m3["trimmed"] == 0, f"Expected shadow graduate before stride, got {m3}"
         assert len(p3["messages"]) == 8
 
-        # 2. Overflow=2 (== stride=2) with an interleaved tool call/result: trims oldest 2 plain pairs, NEVER touches system or tool msgs!
+        # 2. Overflow=2 (== stride=2) where Turn 2 is an OpenAI tool-heavy turn and Turn 3 is also tool-heavy:
+        #    - Turn 1 (2 msgs) + Turn 2 (user + asst(tool_calls) + tool + final asst = 4 msgs) drop ATOMICALLY (6 msgs)!
+        #    - System msg + Turn 3 (including its tool_calls + tool result!) + Turn 4 + active prompt stay 100% intact!
         p4 = {
             "messages": [
                 {"role": "system", "content": "You are helpful."},
                 {"role": "user", "content": "Turn 1 alpha port 4100."},
                 {"role": "assistant", "content": "Noted 4100."},
-                {"role": "user", "content": "Turn 2 beta."},
-                {"role": "assistant", "content": "Noted beta."},
-                {"role": "assistant", "content": "", "tool_calls": [{"id": "tc1", "type": "function", "function": {"name": "ls", "arguments": "{}"}}]},
-                {"role": "tool", "tool_call_id": "tc1", "content": "ok"},
-                {"role": "user", "content": "Turn 3 gamma."},
-                {"role": "assistant", "content": "Noted gamma."},
+                {"role": "user", "content": "Turn 2 inspect beta logs on host-9."},
+                {"role": "assistant", "content": "", "tool_calls": [{"id": "tc_old", "type": "function", "function": {"name": "read_logs", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": "tc_old", "content": "huge raw log output " * 20},
+                {"role": "assistant", "content": "Found host-9 beta logs healthy."},
+                {"role": "user", "content": "Turn 3 check disk usage."},
+                {"role": "assistant", "content": "", "tool_calls": [{"id": "tc_keep", "type": "function", "function": {"name": "df_check", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": "tc_keep", "content": "ok 42%"},
+                {"role": "assistant", "content": "Disk is at 42%."},
                 {"role": "user", "content": "Turn 4 delta."},
                 {"role": "assistant", "content": "Noted delta."},
                 {"role": "user", "content": "Recall Turn 1 alpha port 4100 details?"},
             ]
         }
         m4 = ctrl.augment_proxy_turn(p4, "Recall Turn 1 alpha port 4100 details?", scope="global")
-        assert m4["trimmed"] == 4, f"Expected 2 pairs (4 msgs) trimmed at stride boundary, got {m4}"
+        assert m4["trimmed"] == 6, f"Expected Turn 1 (2 msgs) + tool-heavy Turn 2 (4 msgs) = 6 trimmed, got {m4}"
         assert p4["messages"][0]["role"] == "system"
-        assert any(m.get("role") == "tool" and m.get("tool_call_id") == "tc1" for m in p4["messages"])
+        # Old tool_call/tool result dropped together (zero orphans), recent tc_keep pair preserved intact!
+        assert not any(m.get("tool_call_id") == "tc_old" for m in p4["messages"])
+        assert any(m.get("tool_call_id") == "tc_keep" for m in p4["messages"])
         assert "4100" in m4["block"]
+        # Verify tool-heavy Turn 2 graduated cleanly with tool name + conclusion (not raw log dump!)
+        mems_after_t2 = ctrl.execute_command("memories", scope="global")["memories"]
+        t2_mem = [m for m in mems_after_t2 if "host-9" in m["text"]]
+        assert t2_mem and "read_logs" in t2_mem[0]["text"] and "huge raw log output" not in t2_mem[0]["text"]
+
+        # 2b. Anthropic tool_use + role="user" tool_result atomic grouping + per-scope graduated_hashes isolation!
+        p_anth = {
+            "messages": [
+                {"role": "user", "content": "Mind status: inspect cluster-7 firewall."},
+                {"role": "assistant", "content": [{"type": "tool_use", "id": "tu_1", "name": "check_fw", "input": {}}]},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tu_1", "content": "open 443"}]},
+                {"role": "assistant", "content": [{"type": "text", "text": "Cluster-7 firewall allows 443."}]},
+                {"role": "user", "content": "Mind status: inspect cluster-8."},
+                {"role": "assistant", "content": [{"type": "tool_use", "id": "tu_2", "name": "check_fw", "input": {}}]},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tu_2", "content": "open 8080"}]},
+                {"role": "assistant", "content": [{"type": "text", "text": "Cluster-8 firewall allows 8080."}]},
+                {"role": "user", "content": "Recent turn A."},
+                {"role": "assistant", "content": [{"type": "text", "text": "Ack A."}]},
+                {"role": "user", "content": "Recent turn B."},
+                {"role": "assistant", "content": [{"type": "text", "text": "Ack B."}]},
+                {"role": "user", "content": "Current prompt"},
+            ]
+        }
+        m_anth = ctrl.augment_proxy_turn(p_anth, "Current prompt", scope="proj_anth", api_format="anthropic")
+        assert m_anth["graduated"] == 2 and m_anth["trimmed"] == 8, f"Expected 2 atomic 4-msg Anthropic turns trimmed, got {m_anth}"
+        assert len(p_anth["messages"]) == 5  # Recent A (2) + Recent B (2) + Current prompt (1)
+        assert not any(
+            isinstance(m.get("content"), list) and any(b.get("type") in ("tool_use", "tool_result") for b in m["content"])
+            for m in p_anth["messages"]
+        )
+        # Per-scope graduated_hashes_by_scope isolated between global and proj_anth!
+        gh_map = ctrl._state["graduated_hashes_by_scope"]
+        assert "global" in gh_map and "proj_anth" in gh_map
+        assert set(gh_map["global"]).isdisjoint(set(gh_map["proj_anth"]))
 
         # 3. Shadow-graduated mode (/continuous trim off): never trims messages
         ctrl.execute_command("trim off", scope="global")
