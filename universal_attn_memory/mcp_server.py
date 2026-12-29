@@ -141,9 +141,10 @@ MCP_TOOLS: list[dict[str, Any]] = [
     {
         "name": "sinter_continuous",
         "description": (
-            "Toggle or control Continuous Sinter mode (gradual fade, reconsolidation, supersession, "
-            "and SHA-256 rollback) without switching models. Actions: toggle, on, off, status, memories, "
-            "remember, pin, supersede, fade, save, snapshots, rollback, window."
+            "Toggle or control Continuous Sinter mode and composable Persona Cores (gradual fade, "
+            "multi-core weighted stacking, clone/mix, reconsolidation, supersession, and SHA-256 rollback). "
+            "Actions: toggle, on, off, status, memories, remember, pin, supersede, fade, save, snapshots, rollback, "
+            "window, stride, trim, or 'core <list|new|persona|use|load|unload|weight|primary|clone|mix|delete> ...'."
         ),
         "inputSchema": {
             "type": "object",
@@ -151,12 +152,12 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 "action": {
                     "type": "string",
                     "default": "toggle",
-                    "description": "Action or command string (e.g. 'toggle', 'on', 'off', 'status', 'memories', 'remember', 'pin', 'supersede', 'save', 'rollback').",
+                    "description": "Action or full command (e.g. 'toggle', 'on', 'off', 'status', 'core list', 'core new', 'core load', 'core use', 'core mix', 'remember', 'supersede', 'rollback').",
                 },
-                "text": {"type": "string", "default": "", "description": "Memory text (for remember/pin/supersede new fact) or command arguments."},
+                "text": {"type": "string", "default": "", "description": "Memory text (optionally prefixed with @core) or core command arguments (e.g. 'coding + homelab:0.7 -> hybrid')."},
                 "old_text": {"type": "string", "default": "", "description": "Outdated fact/topic being replaced (for supersede)."},
                 "version": {"type": "integer", "description": "Snapshot version (for rollback)."},
-                "turns": {"type": "integer", "description": "Turn count (for fade or window)."},
+                "turns": {"type": "integer", "description": "Turn count (for fade, window, or stride)."},
                 "project": {"type": "string", "default": "", "description": "Scope / project name (defaults to active project)."},
             },
         },
@@ -167,13 +168,13 @@ MCP_PROMPTS: list[dict[str, Any]] = [
     {
         "name": "continuous",
         "description": (
-            "Toggle or control Continuous Sinter mode (gradual fade, reconsolidation, supersession, "
-            "and SHA-256 rollback) natively in any MCP harness."
+            "Toggle or control Continuous Sinter mode and composable Persona Cores "
+            "(load, stack, weight, clone, mix, remember, supersede, rollback) natively in any MCP harness."
         ),
         "arguments": [
             {
                 "name": "args",
-                "description": "Optional command: on | off | status | memories | remember <fact> | pin <fact> | supersede <old> || <new> | save | rollback [v]",
+                "description": "Optional command: on | off | status | core list | core new <name> [persona] | core load <name>[:w] | core use <a> + <b> | core mix <a> + <b> -> <dst> | remember [@core] <fact> | rollback [v]",
                 "required": False,
             },
             {
@@ -486,7 +487,7 @@ class SinterMCPServer:
                 cmd = f"supersede {old_text} || {text}"
             elif low_act == "rollback" and params.get("version") is not None:
                 cmd = f"rollback {int(params['version'])}"
-            elif low_act in ("fade", "window") and params.get("turns") is not None:
+            elif low_act in ("fade", "window", "stride") and params.get("turns") is not None:
                 cmd = f"{low_act} {int(params['turns'])}"
             elif text:
                 cmd = f"{action} {text}"

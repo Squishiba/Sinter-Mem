@@ -27,6 +27,7 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import shutil
 import threading
 import time
 from typing import Any, Callable, Sequence
@@ -764,6 +765,28 @@ class ContinuousSinterSession:
 
 
 _CONTINUOUS_CMD_RE = re.compile(r"^\s*([/!])continuous(?:\s+(.*))?$", re.IGNORECASE | re.DOTALL)
+_CORE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}$")
+
+
+def _normalize_core_name(name: str) -> str:
+    slug = str(name or "").strip().lower().lstrip("@")
+    if not _CORE_NAME_RE.match(slug):
+        raise ValueError(
+            f"Invalid core name {name!r}: use 1-40 lowercase letters, digits, '-' or '_' (starting with letter/digit)."
+        )
+    return slug
+
+
+def _parse_core_spec_token(tok: str) -> tuple[str, float]:
+    raw = tok.strip()
+    if ":" in raw:
+        n_s, w_s = raw.rsplit(":", 1)
+        w = float(w_s)
+    else:
+        n_s, w = raw, 1.0
+    if not (0.05 <= w <= 2.0):
+        raise ValueError(f"Core weight must be in [0.05, 2.0], got {w}")
+    return _normalize_core_name(n_s), round(float(w), 3)
 
 
 def parse_continuous_command(text: str) -> tuple[str, str] | None:
@@ -946,23 +969,132 @@ class ContinuousModeController:
 
         self._lock = threading.RLock()
         self._state_mtime: float = -1.0
-        self._pad_manifest_mtime: float = -1.0
         self._state: dict[str, Any] = {
             "default_enabled": self._default_enabled,
             "scopes": {},
+            "active_cores": {},
+            "primary_cores": {},
             "recent_window_turns": None,
             "trim_stride": None,
             "trim_graduated_messages": None,
             "graduated_hashes": [],
         }
-        self._session: ContinuousSinterSession | None = None
+        self._sessions: dict[str, ContinuousSinterSession] = {}
+        self._core_manifest_mtimes: dict[str, float] = {}
         self._load_state_locked(force=True)
+
+    @property
+    def _session(self) -> ContinuousSinterSession | None:
+        return self._sessions.get("default")
 
     @classmethod
     def default_pad_dir_for_db(cls, db_path: str | Path) -> Path:
         p = Path(str(db_path or "sinter.db"))
         parent = p.parent if str(p.parent) not in ("", ".") else Path.cwd()
         return parent / f"{p.stem}_continuous_pad"
+
+    def _core_dir(self, core_name: str) -> Path:
+        slug = _normalize_core_name(core_name)
+        if slug == "default":
+            return self.pad_dir
+        return self.pad_dir / "cores" / slug
+
+    def _core_meta_path(self, core_name: str) -> Path:
+        return self._core_dir(core_name) / "core_meta.json"
+
+    def _read_core_meta_locked(self, core_name: str) -> dict[str, Any]:
+        slug = _normalize_core_name(core_name)
+        mp = self._core_meta_path(slug)
+        if mp.exists():
+            try:
+                data = json.loads(mp.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    data.setdefault("name", slug)
+                    data.setdefault("persona", "")
+                    data.setdefault("description", "")
+                    data.setdefault("lineage", [])
+                    return data
+            except Exception:
+                pass
+        return {
+            "name": slug,
+            "persona": "",
+            "description": ("Default continuous lived pad" if slug == "default" else ""),
+            "created_at": time.time(),
+            "lineage": [],
+        }
+
+    def _write_core_meta_locked(self, core_name: str, meta: dict[str, Any]) -> None:
+        slug = _normalize_core_name(core_name)
+        cdir = self._core_dir(slug)
+        cdir.mkdir(parents=True, exist_ok=True)
+        mp = cdir / "core_meta.json"
+        out = dict(meta)
+        out["name"] = slug
+        tmp = mp.with_suffix(".tmp")
+        tmp.write_text(json.dumps(out, indent=2), encoding="utf-8")
+        tmp.replace(mp)
+
+    def _available_core_names_locked(self) -> list[str]:
+        names = ["default"]
+        cores_root = self.pad_dir / "cores"
+        if cores_root.is_dir():
+            for child in sorted(cores_root.iterdir()):
+                if child.is_dir() and _CORE_NAME_RE.match(child.name) and child.name != "default":
+                    names.append(child.name)
+        return names
+
+    def _active_cores_locked(self, scope: str) -> list[dict[str, Any]]:
+        sc = self._norm_scope(scope)
+        ac_map = self._state.get("active_cores") or {}
+        raw_list = ac_map.get(sc) or ac_map.get("global")
+        avail = set(self._available_core_names_locked())
+        if isinstance(raw_list, list) and raw_list:
+            cleaned: list[dict[str, Any]] = []
+            seen: set[str] = set()
+            for item in raw_list:
+                if not isinstance(item, dict):
+                    continue
+                nm = str(item.get("name") or "").strip().lower()
+                if nm in avail and nm not in seen:
+                    w = min(2.0, max(0.05, float(item.get("weight", 1.0))))
+                    cleaned.append({"name": nm, "weight": round(w, 3)})
+                    seen.add(nm)
+            if cleaned:
+                return cleaned
+        return [{"name": "default", "weight": 1.0}]
+
+    def _primary_core_locked(self, scope: str) -> str:
+        sc = self._norm_scope(scope)
+        active = self._active_cores_locked(sc)
+        active_names = [c["name"] for c in active]
+        pm = self._state.get("primary_cores") or {}
+        cand = str(pm.get(sc) or pm.get("global") or "").strip().lower()
+        if cand in active_names:
+            return cand
+        return active_names[0]
+
+    def _set_active_cores_locked(
+        self,
+        scope: str,
+        cores: list[dict[str, Any]],
+        *,
+        primary: str | None = None,
+    ) -> None:
+        sc = self._norm_scope(scope)
+        if not cores:
+            cores = [{"name": "default", "weight": 1.0}]
+        ac_map = dict(self._state.get("active_cores") or {})
+        ac_map[sc] = [{"name": str(c["name"]), "weight": round(float(c.get("weight", 1.0)), 3)} for c in cores]
+        self._state["active_cores"] = ac_map
+        names = [c["name"] for c in ac_map[sc]]
+        pm = dict(self._state.get("primary_cores") or {})
+        if primary and primary in names:
+            pm[sc] = primary
+        elif pm.get(sc) not in names:
+            pm[sc] = names[0]
+        self._state["primary_cores"] = pm
+        self._save_state_locked()
 
     def _load_state_locked(self, *, force: bool = False) -> None:
         if not self.state_path.exists():
@@ -978,6 +1110,8 @@ class ContinuousModeController:
             if isinstance(raw, dict):
                 self._state["default_enabled"] = bool(raw.get("default_enabled", self._default_enabled))
                 self._state["scopes"] = dict(raw.get("scopes") or {})
+                self._state["active_cores"] = dict(raw.get("active_cores") or {})
+                self._state["primary_cores"] = dict(raw.get("primary_cores") or {})
                 rwt = raw.get("recent_window_turns")
                 self._state["recent_window_turns"] = (max(1, int(rwt)) if rwt is not None else None)
                 tst = raw.get("trim_stride")
@@ -1010,7 +1144,7 @@ class ContinuousModeController:
         v = self._state.get("trim_graduated_messages")
         return bool(v) if v is not None else self._trim_graduated_messages
 
-    def _migrate_pad_dimension_locked(self, old_sess: ContinuousSinterSession) -> ContinuousSinterSession:
+    def _migrate_pad_dimension_locked(self, old_sess: ContinuousSinterSession, core_dir: Path) -> ContinuousSinterSession:
         """Losslessly re-index active anchors into a fresh pad when embedder dimension changes."""
         old_dim = int(old_sess.pad.cfg.canonical_dim)
         old_turn = int(old_sess.pad.turn_counter.item())
@@ -1023,7 +1157,7 @@ class ContinuousModeController:
         )
         new_sess = ContinuousSinterSession(
             encoder=self.encoder,
-            pad_dir=self.pad_dir,
+            pad_dir=core_dir,
             session_config=sess_cfg,
             device="cpu",
         )
@@ -1063,33 +1197,40 @@ class ContinuousModeController:
         )
         return new_sess
 
-    def _ensure_session_locked(self) -> ContinuousSinterSession:
-        manifest = self.pad_dir / "manifest.json"
+    def _ensure_session_locked(self, core_name: str = "default") -> ContinuousSinterSession:
+        slug = _normalize_core_name(core_name)
+        cdir = self._core_dir(slug)
+        cdir.mkdir(parents=True, exist_ok=True)
+        manifest = cdir / "manifest.json"
         cur_mt = manifest.stat().st_mtime if manifest.exists() else -1.0
-        if self._session is None or (cur_mt > 0 and cur_mt != self._pad_manifest_mtime):
+        prev_mt = self._core_manifest_mtimes.get(slug, -1.0)
+        if slug not in self._sessions or (cur_mt > 0 and cur_mt != prev_mt):
             sess_cfg = ContinuousSessionConfig(
                 recent_window_turns=self._effective_window_turns(),
                 autosave_every_turns=self._autosave_every_turns,
             )
             loaded = ContinuousSinterSession.open(
-                self.pad_dir,
+                cdir,
                 encoder=self.encoder,
                 session_config=sess_cfg,
                 device="cpu",
             )
             target_dim = int(EmbedderPadAdapter(self.encoder).dim)
             if int(loaded.pad.cfg.canonical_dim) != target_dim:
-                loaded = self._migrate_pad_dimension_locked(loaded)
-            self._session = loaded
-            self._pad_manifest_mtime = manifest.stat().st_mtime if manifest.exists() else -1.0
-        return self._session
+                loaded = self._migrate_pad_dimension_locked(loaded, cdir)
+            self._sessions[slug] = loaded
+            self._core_manifest_mtimes[slug] = manifest.stat().st_mtime if manifest.exists() else -1.0
+        return self._sessions[slug]
 
-    def _save_pad_locked(self, tag: str = "continuous") -> Any:
-        sess = self._session if self._session is not None else self._ensure_session_locked()
+    def _save_pad_locked(self, tag: str = "continuous", *, core_name: str = "default") -> Any:
+        slug = _normalize_core_name(core_name)
+        sess = self._sessions.get(slug)
+        if sess is None:
+            sess = self._ensure_session_locked(slug)
         rec = sess.save_checkpoint(tag=tag)
-        manifest = self.pad_dir / "manifest.json"
+        manifest = self._core_dir(slug) / "manifest.json"
         if manifest.exists():
-            self._pad_manifest_mtime = manifest.stat().st_mtime
+            self._core_manifest_mtimes[slug] = manifest.stat().st_mtime
         return rec
 
     def _norm_scope(self, scope: str | None) -> str:
@@ -1131,17 +1272,70 @@ class ContinuousModeController:
             self._save_state_locked()
             return self.status_dict(scope=sc)
 
+    def list_cores(self, *, scope: str | None = None) -> list[dict[str, Any]]:
+        """List all available Persona Cores with mounted state, weights, memory counts, and persona directives."""
+        with self._lock:
+            self._load_state_locked()
+            sc = self._norm_scope(scope)
+            active_map = {c["name"]: float(c["weight"]) for c in self._active_cores_locked(sc)}
+            primary = self._primary_core_locked(sc)
+            rows: list[dict[str, Any]] = []
+            for nm in self._available_core_names_locked():
+                sess = self._ensure_session_locked(nm)
+                meta = self._read_core_meta_locked(nm)
+                st = sess.pad.status_summary()
+                snaps = sess.list_snapshots()
+                rows.append(
+                    {
+                        "name": nm,
+                        "mounted": nm in active_map,
+                        "weight": active_map.get(nm, 0.0),
+                        "primary": nm == primary,
+                        "persona": str(meta.get("persona") or ""),
+                        "description": str(meta.get("description") or ""),
+                        "lineage": list(meta.get("lineage") or []),
+                        "pad": st,
+                        "snapshot_count": len(snaps),
+                    }
+                )
+            return rows
+
     def status_dict(self, *, scope: str | None = None) -> dict[str, Any]:
         with self._lock:
             self._load_state_locked()
             sc = self._norm_scope(scope)
-            sess = self._ensure_session_locked()
+            active_cores = self._active_cores_locked(sc)
+            primary = self._primary_core_locked(sc)
+            sess = self._ensure_session_locked(primary)
             pad_st = sess.pad.status_summary()
             snaps = sess.list_snapshots()
+            total_anchors = 0
+            total_banks = 0
+            mounted_details = []
+            for c in active_cores:
+                cs = self._ensure_session_locked(c["name"])
+                cst = cs.pad.status_summary()
+                cm = self._read_core_meta_locked(c["name"])
+                total_anchors += int(cst["num_anchors"])
+                total_banks += int(cst["num_banks"])
+                mounted_details.append(
+                    {
+                        "name": c["name"],
+                        "weight": c["weight"],
+                        "primary": c["name"] == primary,
+                        "persona": str(cm.get("persona") or ""),
+                        "num_anchors": int(cst["num_anchors"]),
+                        "num_banks": int(cst["num_banks"]),
+                        "mean_heat": float(cst["mean_anchor_heat"]),
+                    }
+                )
             return {
                 "enabled": self.is_enabled(sc),
                 "scope": sc,
                 "scopes": dict(self._state.get("scopes") or {}),
+                "active_cores": mounted_details,
+                "primary_core": primary,
+                "available_cores": self._available_core_names_locked(),
                 "recent_window_turns": self._effective_window_turns(),
                 "trim_stride": self._effective_trim_stride(),
                 "trim_graduated_messages": self._effective_trim_graduated(),
@@ -1149,9 +1343,371 @@ class ContinuousModeController:
                 "encoder": self.encoder.name if hasattr(self.encoder, "name") else type(self.encoder).__name__,
                 "pad_dim": int(sess.pad.cfg.canonical_dim),
                 "pad": pad_st,
+                "total_mounted_anchors": total_anchors,
+                "total_mounted_banks": total_banks,
                 "snapshot_count": len(snaps),
                 "latest_snapshot": (snaps[-1].snapshot_id if snaps else None),
             }
+
+    def _split_target_core_prefix(self, arg: str, default_core: str) -> tuple[str, str]:
+        """Allow optional ``@core_name <rest>`` prefix on remember/pin/supersede/save/rollback."""
+        s = arg.strip()
+        if s.startswith("@"):
+            parts = s.split(None, 1)
+            cname = _normalize_core_name(parts[0])
+            rest = parts[1].strip() if len(parts) > 1 else ""
+            if cname not in self._available_core_names_locked():
+                raise ValueError(f"Unknown core `{cname}`. Create it first with `/continuous core new {cname}`.")
+            return cname, rest
+        return default_core, s
+
+    def _handle_core_command_locked(self, arg: str, *, scope: str) -> dict[str, Any]:
+        """Handle ``/continuous core <subcmd> ...`` (list, new, persona, use, load, unload, weight, primary, clone, mix, delete)."""
+        parts = arg.strip().split(None, 1) if arg.strip() else ["list"]
+        csub = parts[0].strip().lower()
+        crest = parts[1].strip() if len(parts) > 1 else ""
+        avail = set(self._available_core_names_locked())
+        active = self._active_cores_locked(scope)
+        primary = self._primary_core_locked(scope)
+
+        if csub in ("list", "ls", ""):
+            rows = self.list_cores(scope=scope)
+            lines = [f"Persona Cores (scope `{scope}`, {len(rows)} total):"]
+            for r in rows:
+                marker = "*" if r["mounted"] else " "
+                wtag = f" w={r['weight']:.2f}" if r["mounted"] else ""
+                ptag = " [WRITE]" if r["primary"] else ""
+                pdesc = f" — \"{r['persona']}\"" if r["persona"] else ""
+                lines.append(
+                    f"  {marker} `{r['name']}`{wtag}{ptag}: {r['pad']['num_anchors']} mems, "
+                    f"{r['pad']['num_banks']} banks, heat={r['pad']['mean_anchor_heat']:.2f}{pdesc}"
+                )
+            return {"ok": True, "action": "core_list", "cores": rows, "message": "\n".join(lines)}
+
+        if csub in ("new", "create"):
+            if not crest:
+                return {"ok": False, "action": "core_new", "message": "Usage: `/continuous core new <name> [persona directive]`"}
+            np = crest.split(None, 1)
+            cname = _normalize_core_name(np[0])
+            persona = np[1].strip() if len(np) > 1 else ""
+            if cname in avail:
+                return {"ok": False, "action": "core_new", "message": f"Core `{cname}` already exists."}
+            self._write_core_meta_locked(
+                cname,
+                {"name": cname, "persona": persona, "description": persona, "created_at": time.time(), "lineage": []},
+            )
+            self._ensure_session_locked(cname)
+            self._save_pad_locked(tag="init", core_name=cname)
+            ptxt = f" with persona: \"{persona}\"" if persona else ""
+            return {
+                "ok": True,
+                "action": "core_new",
+                "core": cname,
+                "message": f"Created Persona Core `{cname}`{ptxt}. Mount it with `/continuous core load {cname}` or `/continuous core use {cname}`.",
+            }
+
+        if csub == "persona":
+            if not crest:
+                return {"ok": False, "action": "core_persona", "message": "Usage: `/continuous core persona <name> <directive | clear>`"}
+            np = crest.split(None, 1)
+            cname = _normalize_core_name(np[0])
+            if cname not in avail:
+                return {"ok": False, "action": "core_persona", "message": f"Core `{cname}` not found."}
+            directive = np[1].strip() if len(np) > 1 else ""
+            if directive.lower() == "clear":
+                directive = ""
+            meta = self._read_core_meta_locked(cname)
+            meta["persona"] = directive
+            if directive and not meta.get("description"):
+                meta["description"] = directive
+            self._write_core_meta_locked(cname, meta)
+            return {
+                "ok": True,
+                "action": "core_persona",
+                "core": cname,
+                "persona": directive,
+                "message": (f"Updated persona for `{cname}`: \"{directive}\"" if directive else f"Cleared persona directive for `{cname}`."),
+            }
+
+        if csub == "use":
+            if not crest:
+                return {"ok": False, "action": "core_use", "message": "Usage: `/continuous core use <core>[:w] [+ <core2>[:w2] ...]`"}
+            tokens = [t.strip() for t in re.split(r"[+,]+", crest) if t.strip()]
+            specs: list[dict[str, Any]] = []
+            seen: set[str] = set()
+            for tok in tokens:
+                cn, cw = _parse_core_spec_token(tok)
+                if cn not in avail:
+                    return {"ok": False, "action": "core_use", "message": f"Core `{cn}` not found. Create it with `/continuous core new {cn}`."}
+                if cn not in seen:
+                    specs.append({"name": cn, "weight": cw})
+                    seen.add(cn)
+            self._set_active_cores_locked(scope, specs, primary=specs[0]["name"])
+            desc = ", ".join(f"`{c['name']}` ({c['weight']:.2f})" for c in specs)
+            return {
+                "ok": True,
+                "action": "core_use",
+                "active_cores": specs,
+                "primary_core": specs[0]["name"],
+                "message": f"Mounted Persona Core(s): {desc} (primary write core: `{specs[0]['name']}`).",
+            }
+
+        if csub in ("load", "mount", "add"):
+            if not crest:
+                return {"ok": False, "action": "core_load", "message": "Usage: `/continuous core load <name>[:weight]`"}
+            tokens = [t.strip() for t in re.split(r"[+,]+", crest) if t.strip()]
+            cur = [dict(c) for c in active]
+            cur_by_name = {c["name"]: c for c in cur}
+            for tok in tokens:
+                cn, cw = _parse_core_spec_token(tok)
+                if cn not in avail:
+                    return {"ok": False, "action": "core_load", "message": f"Core `{cn}` not found. Create it with `/continuous core new {cn}`."}
+                if cn in cur_by_name:
+                    cur_by_name[cn]["weight"] = cw
+                else:
+                    entry = {"name": cn, "weight": cw}
+                    cur.append(entry)
+                    cur_by_name[cn] = entry
+            self._set_active_cores_locked(scope, cur, primary=primary)
+            desc = ", ".join(f"`{c['name']}` ({c['weight']:.2f})" for c in cur)
+            return {
+                "ok": True,
+                "action": "core_load",
+                "active_cores": cur,
+                "primary_core": self._primary_core_locked(scope),
+                "message": f"Active Persona Core stack: {desc} (writing to `{self._primary_core_locked(scope)}`).",
+            }
+
+        if csub in ("unload", "unmount", "remove"):
+            if not crest:
+                return {"ok": False, "action": "core_unload", "message": "Usage: `/continuous core unload <name>`"}
+            cn = _normalize_core_name(crest.split()[0])
+            remaining = [dict(c) for c in active if c["name"] != cn]
+            if len(remaining) == len(active):
+                return {"ok": False, "action": "core_unload", "message": f"Core `{cn}` is not currently mounted."}
+            if not remaining:
+                remaining = [{"name": "default", "weight": 1.0}]
+            new_prim = primary if any(c["name"] == primary for c in remaining) else remaining[0]["name"]
+            self._set_active_cores_locked(scope, remaining, primary=new_prim)
+            desc = ", ".join(f"`{c['name']}` ({c['weight']:.2f})" for c in remaining)
+            return {
+                "ok": True,
+                "action": "core_unload",
+                "active_cores": remaining,
+                "primary_core": new_prim,
+                "message": f"Unmounted `{cn}`. Active stack: {desc} (writing to `{new_prim}`).",
+            }
+
+        if csub == "weight":
+            wp = crest.split()
+            if len(wp) != 2:
+                return {"ok": False, "action": "core_weight", "message": "Usage: `/continuous core weight <name> <0.05..2.0>`"}
+            cn, cw = _parse_core_spec_token(f"{wp[0]}:{wp[1]}")
+            updated = False
+            cur = [dict(c) for c in active]
+            for c in cur:
+                if c["name"] == cn:
+                    c["weight"] = cw
+                    updated = True
+            if not updated:
+                if cn not in avail:
+                    return {"ok": False, "action": "core_weight", "message": f"Core `{cn}` not found."}
+                cur.append({"name": cn, "weight": cw})
+            self._set_active_cores_locked(scope, cur, primary=primary)
+            return {
+                "ok": True,
+                "action": "core_weight",
+                "active_cores": cur,
+                "message": f"Set weight of `{cn}` to **{cw:.2f}**.",
+            }
+
+        if csub == "primary":
+            if not crest:
+                return {"ok": False, "action": "core_primary", "message": "Usage: `/continuous core primary <name>`"}
+            cn = _normalize_core_name(crest.split()[0])
+            if cn not in avail:
+                return {"ok": False, "action": "core_primary", "message": f"Core `{cn}` not found."}
+            cur = [dict(c) for c in active]
+            if not any(c["name"] == cn for c in cur):
+                cur.append({"name": cn, "weight": 1.0})
+            self._set_active_cores_locked(scope, cur, primary=cn)
+            return {
+                "ok": True,
+                "action": "core_primary",
+                "primary_core": cn,
+                "active_cores": cur,
+                "message": f"Primary write core set to `{cn}` (new memories & graduated turns will write here).",
+            }
+
+        if csub in ("clone", "fork"):
+            cp = crest.split()
+            if len(cp) != 2:
+                return {"ok": False, "action": "core_clone", "message": "Usage: `/continuous core clone <source> <new_name>`"}
+            src = _normalize_core_name(cp[0])
+            dst = _normalize_core_name(cp[1])
+            if src not in avail:
+                return {"ok": False, "action": "core_clone", "message": f"Source core `{src}` not found."}
+            if dst in avail:
+                return {"ok": False, "action": "core_clone", "message": f"Target core `{dst}` already exists."}
+            src_sess = self._ensure_session_locked(src)
+            src_meta = self._read_core_meta_locked(src)
+            dst_dir = self._core_dir(dst)
+            dst_dir.mkdir(parents=True, exist_ok=True)
+            dst_meta = dict(src_meta)
+            dst_meta["name"] = dst
+            dst_meta["created_at"] = time.time()
+            dst_meta["lineage"] = [{"op": "clone", "source": src, "at": time.time()}]
+            self._write_core_meta_locked(dst, dst_meta)
+            # Reconstruct cleanly via SHA-256 checkpoint copy so weights + anchors + window are identical & isolated!
+            dst_sess = self._migrate_pad_dimension_locked(src_sess, dst_dir)
+            self._sessions[dst] = dst_sess
+            manifest = dst_dir / "manifest.json"
+            if manifest.exists():
+                self._core_manifest_mtimes[dst] = manifest.stat().st_mtime
+            return {
+                "ok": True,
+                "action": "core_clone",
+                "core": dst,
+                "anchors": len(dst_sess.pad.exact_anchors),
+                "message": f"Cloned `{src}` -> `{dst}` ({len(dst_sess.pad.exact_anchors)} memories, full isolated SHA-256 checkpoint).",
+            }
+
+        if csub in ("mix", "merge", "combine"):
+            if "->" not in crest:
+                return {
+                    "ok": False,
+                    "action": "core_mix",
+                    "message": "Usage: `/continuous core mix <coreA>[:wA] + <coreB>[:wB] -> <new_core>`",
+                }
+            lhs, rhs = crest.split("->", 1)
+            dst = _normalize_core_name(rhs.strip().split()[0])
+            if dst in avail:
+                return {"ok": False, "action": "core_mix", "message": f"Target core `{dst}` already exists. Pick a fresh name."}
+            src_tokens = [t.strip() for t in re.split(r"[+,]+", lhs) if t.strip()]
+            if len(src_tokens) < 2:
+                return {"ok": False, "action": "core_mix", "message": "Specify at least two source cores separated by `+`."}
+            sources: list[tuple[str, float]] = []
+            for tok in src_tokens:
+                sn, sw = _parse_core_spec_token(tok)
+                if sn not in avail:
+                    return {"ok": False, "action": "core_mix", "message": f"Source core `{sn}` not found."}
+                sources.append((sn, sw))
+
+            max_w = max(w for _, w in sources)
+            dst_dir = self._core_dir(dst)
+            dst_dir.mkdir(parents=True, exist_ok=True)
+            dst_sess = ContinuousSinterSession(
+                encoder=self.encoder,
+                pad_dir=dst_dir,
+                session_config=ContinuousSessionConfig(
+                    recent_window_turns=self._effective_window_turns(),
+                    autosave_every_turns=self._autosave_every_turns,
+                ),
+                device="cpu",
+            )
+
+            persona_parts: list[str] = []
+            merged_count = 0
+            for sn, sw in sources:
+                ss = self._ensure_session_locked(sn)
+                sm = self._read_core_meta_locked(sn)
+                sp = str(sm.get("persona") or "").strip()
+                if sp:
+                    persona_parts.append(f"[{sn} {sw:.2f}] {sp}")
+                rel_scale = sw / max(max_w, 1e-6)
+                for anc in ss.pad.exact_anchors:
+                    ss.pad._normalize_anchor_fields(anc)
+                    txt = str(anc.get("text") or "").strip()
+                    if not txt:
+                        continue
+                    scaled_heat = 1.0 if anc.get("pinned") else min(1.0, max(0.05, float(anc.get("heat", 1.0)) * rel_scale))
+                    m_copy = dict(anc.get("meta") or {})
+                    m_copy["source_core"] = sn
+                    m_copy["mix_weight"] = sw
+                    dst_sess.remember(
+                        txt,
+                        pinned=bool(anc.get("pinned", False)),
+                        initial_heat=scaled_heat,
+                        meta=m_copy,
+                        advance_turn=False,
+                        consolidate_slow=bool(anc.get("core", False) or anc.get("pinned", False)),
+                    )
+                    merged_count += 1
+
+            blended_persona = " | ".join(persona_parts)
+            self._write_core_meta_locked(
+                dst,
+                {
+                    "name": dst,
+                    "persona": blended_persona,
+                    "description": f"Mixed from {', '.join(f'{n}:{w:.2f}' for n, w in sources)}",
+                    "created_at": time.time(),
+                    "lineage": [{"op": "mix", "sources": [{"name": n, "weight": w} for n, w in sources], "at": time.time()}],
+                },
+            )
+            rec = dst_sess.save_checkpoint(
+                tag=f"mix_{dst}",
+                metrics={"sources": [{"name": n, "weight": w} for n, w in sources], "merged_anchors": merged_count},
+            )
+            self._sessions[dst] = dst_sess
+            manifest = dst_dir / "manifest.json"
+            if manifest.exists():
+                self._core_manifest_mtimes[dst] = manifest.stat().st_mtime
+            src_desc = " + ".join(f"`{n}` ({w:.2f})" for n, w in sources)
+            return {
+                "ok": True,
+                "action": "core_mix",
+                "core": dst,
+                "merged_anchors": len(dst_sess.pad.exact_anchors),
+                "snapshot_id": rec.snapshot_id,
+                "message": (
+                    f"Mixed {src_desc} -> new Persona Core `{dst}` "
+                    f"({len(dst_sess.pad.exact_anchors)} active memories, {dst_sess.pad.num_banks} MoE banks; sources untouched).\n"
+                    f"Activate with `/continuous core use {dst}` or `/continuous core load {dst}`."
+                ),
+            }
+
+        if csub in ("delete", "rm"):
+            if not crest:
+                return {"ok": False, "action": "core_delete", "message": "Usage: `/continuous core delete <name>`"}
+            cn = _normalize_core_name(crest.split()[0])
+            if cn == "default":
+                return {"ok": False, "action": "core_delete", "message": "Cannot delete the `default` core."}
+            if cn not in avail:
+                return {"ok": False, "action": "core_delete", "message": f"Core `{cn}` not found."}
+            # Unmount from every scope referencing it
+            ac_map = dict(self._state.get("active_cores") or {})
+            for sk, clist in list(ac_map.items()):
+                rem = [c for c in clist if c.get("name") != cn]
+                ac_map[sk] = rem or [{"name": "default", "weight": 1.0}]
+            self._state["active_cores"] = ac_map
+            pm = dict(self._state.get("primary_cores") or {})
+            for sk, pnm in list(pm.items()):
+                if pnm == cn:
+                    pm[sk] = ac_map.get(sk, [{"name": "default"}])[0]["name"]
+            self._state["primary_cores"] = pm
+            self._save_state_locked()
+            self._sessions.pop(cn, None)
+            self._core_manifest_mtimes.pop(cn, None)
+            shutil.rmtree(self._core_dir(cn), ignore_errors=True)
+            return {"ok": True, "action": "core_delete", "core": cn, "message": f"Deleted Persona Core `{cn}`."}
+
+        return {
+            "ok": csub == "help",
+            "action": "core_help",
+            "message": (
+                "Persona Core commands (`/continuous core ...` or `!continuous core ...`):\n"
+                "- `core list` — list all cores, mount status, weights, and persona directives\n"
+                "- `core new <name> [persona]` — create a new Persona Core\n"
+                "- `core persona <name> <directive | clear>` — set/clear voice or role directive\n"
+                "- `core use <a[:w]> [+ b[:w]]` — switch to one or more cores\n"
+                "- `core load <name>[:w]` / `core unload <name>` — add/remove cores live\n"
+                "- `core weight <name> <w>` / `core primary <name>` — tune blend weight & write target\n"
+                "- `core clone <src> <dst>` — fork a core safely\n"
+                "- `core mix <a[:w]> + <b[:w]> -> <dst>` — blend 2+ cores into a new hybrid core\n"
+                "- `core delete <name>` — remove a non-default core"
+            ),
+        }
 
     def execute_command(self, raw_command: str, *, scope: str | None = None) -> dict[str, Any]:
         """Execute a ``/continuous`` / ``!continuous`` command (or subcommand string) and return structured + human reply."""
@@ -1170,27 +1726,39 @@ class ContinuousModeController:
 
         with self._lock:
             self._load_state_locked()
-            sess = self._ensure_session_locked()
+            if sub in ("core", "cores", "persona"):
+                if sub == "cores" and not arg:
+                    arg = "list"
+                elif sub == "persona":
+                    arg = f"persona {arg}".strip()
+                try:
+                    return self._handle_core_command_locked(arg, scope=sc)
+                except ValueError as exc:
+                    return {"ok": False, "action": "core_error", "message": str(exc)}
+
+            primary = self._primary_core_locked(sc)
+            sess = self._ensure_session_locked(primary)
 
             if sub in ("toggle", ""):
                 new_val = not self.is_enabled(sc)
                 st = self.set_enabled(new_val, scope=sc)
-                pad = st["pad"]
+                cores_s = ", ".join(f"`{c['name']}` ({c['weight']:.2f})" for c in st["active_cores"])
                 msg = (
                     f"Continuous Sinter is now **{'ON' if new_val else 'OFF'}** (scope: `{sc}`).\n"
-                    f"Turn: {pad['turn']} | Active memories: {pad['num_anchors']} "
-                    f"(fading: {pad['fading_anchors']}, pinned: {pad['pinned_anchors']}) | "
-                    f"MoE banks: {pad['num_banks']} | Rolling window: {st['recent_window_turns']} turns."
+                    f"Mounted cores: {cores_s} [write: `{st['primary_core']}`] | "
+                    f"Mounted memories: {st['total_mounted_anchors']} | "
+                    f"Rolling window: {st['recent_window_turns']} (stride {st['trim_stride']})."
                 )
                 return {"ok": True, "action": "toggle", "enabled": new_val, "message": msg, "status": st}
 
             if sub in ("on", "enable", "true", "1"):
                 st = self.set_enabled(True, scope=sc)
-                pad = st["pad"]
+                cores_s = ", ".join(f"`{c['name']}` ({c['weight']:.2f})" for c in st["active_cores"])
                 msg = (
                     f"Continuous Sinter is now **ON** (scope: `{sc}`).\n"
-                    f"Older turns past {st['recent_window_turns']} will graduate smoothly into the weight-pad "
-                    f"(active memories: {pad['num_anchors']}, MoE banks: {pad['num_banks']})."
+                    f"Mounted cores: {cores_s} [write: `{st['primary_core']}`] | "
+                    f"Rolling window: {st['recent_window_turns']} (stride {st['trim_stride']}, "
+                    f"active memories: {st['total_mounted_anchors']})."
                 )
                 return {"ok": True, "action": "on", "enabled": True, "message": msg, "status": st}
 
@@ -1198,111 +1766,153 @@ class ContinuousModeController:
                 st = self.set_enabled(False, scope=sc)
                 msg = (
                     f"Continuous Sinter is now **OFF** (scope: `{sc}`). "
-                    f"Your lived pad remains safely saved on disk ({st['pad']['num_anchors']} memories)."
+                    f"Your persona cores remain safely saved on disk ({st['total_mounted_anchors']} mounted memories)."
                 )
                 return {"ok": True, "action": "off", "enabled": False, "message": msg, "status": st}
 
             if sub == "status":
                 st = self.status_dict(scope=sc)
                 pad = st["pad"]
+                cores_s = ", ".join(
+                    f"`{c['name']}`({c['weight']:.2f}{'*' if c['primary'] else ''}: {c['num_anchors']}m)"
+                    for c in st["active_cores"]
+                )
                 msg = (
                     f"Continuous Sinter: **{'ON' if st['enabled'] else 'OFF'}** (scope: `{sc}`)\n"
-                    f"- Turn clock: {pad['turn']} | Rolling window: {st['recent_window_turns']} turns\n"
-                    f"- MoE banks: {pad['num_banks']} (mean heat {pad['mean_bank_heat']:.2f}) | W_slow writes: {pad['slow_writes']}\n"
-                    f"- Memories: {pad['num_anchors']} (pinned={pad['pinned_anchors']}, core={pad['core_anchors']}, "
-                    f"fading={pad['fading_anchors']}, superseded={pad['superseded_revisions']}, mean heat={pad['mean_anchor_heat']:.2f})\n"
-                    f"- Snapshots: {st['snapshot_count']} (latest: {st['latest_snapshot'] or 'none'})"
+                    f"- Mounted cores: {cores_s} (available: {', '.join(st['available_cores'])})\n"
+                    f"- Turn clock (`{st['primary_core']}`): {pad['turn']} | Window: {st['recent_window_turns']} turns (stride {st['trim_stride']}, trim={'on' if st['trim_graduated_messages'] else 'off'})\n"
+                    f"- MoE banks: {st['total_mounted_banks']} | Memories: {st['total_mounted_anchors']} "
+                    f"(primary pinned={pad['pinned_anchors']}, core={pad['core_anchors']}, fading={pad['fading_anchors']}, mean heat={pad['mean_anchor_heat']:.2f})\n"
+                    f"- Snapshots (`{st['primary_core']}`): {st['snapshot_count']} (latest: {st['latest_snapshot'] or 'none'})"
                 )
                 return {"ok": True, "action": "status", "enabled": st["enabled"], "message": msg, "status": st}
 
             if sub in ("memories", "list"):
-                mems = sess.list_memories()
+                target_core = None
+                if arg.strip():
+                    target_core = _normalize_core_name(arg.strip().split()[0])
+                    if target_core not in self._available_core_names_locked():
+                        return {"ok": False, "action": "memories", "message": f"Core `{target_core}` not found."}
+                query_cores = [target_core] if target_core else [c["name"] for c in self._active_cores_locked(sc)]
+                mems: list[dict[str, Any]] = []
+                for cn in query_cores:
+                    cs = self._ensure_session_locked(cn)
+                    for m in cs.list_memories():
+                        mc = dict(m)
+                        mc["core_name"] = cn
+                        mems.append(mc)
+                mems.sort(key=lambda r: (1 if r["pinned"] else 0, r["heat"], r["turn"]), reverse=True)
                 if not mems:
                     msg = "No continuous memories stored yet. Use `/continuous remember <fact>` or chat with Continuous Mode ON."
                 else:
-                    lines = [f"Continuous Memories ({len(mems)} total):"]
-                    for m in mems[:20]:
-                        flags = []
+                    lines = [f"Continuous Memories ({len(mems)} across {', '.join(query_cores)}):"]
+                    for m in mems[:25]:
+                        flags = [m["core_name"]]
                         if m["pinned"]:
                             flags.append("PIN")
                         if m["core"]:
                             flags.append("CORE")
                         if m["superseded_history"]:
                             flags.append(f"rev+{len(m['superseded_history'])}")
-                        ftag = f" [{' '.join(flags)}]" if flags else ""
                         lines.append(
-                            f"- `{m['anchor_id']}` {_heat_bar_text(m['heat'])} (recalls={m['recall_count']}){ftag}: {m['text']}"
+                            f"- `{m['anchor_id']}` {_heat_bar_text(m['heat'])} [{' '.join(flags)}] (recalls={m['recall_count']}): {m['text']}"
                         )
                     msg = "\n".join(lines)
                 return {"ok": True, "action": "memories", "memories": mems, "message": msg}
 
             if sub in ("remember", "pin"):
-                if not arg:
-                    return {"ok": False, "action": sub, "message": f"Usage: `/continuous {sub} <fact>`"}
+                try:
+                    tcore, text_body = self._split_target_core_prefix(arg, primary)
+                except ValueError as exc:
+                    return {"ok": False, "action": sub, "message": str(exc)}
+                if not text_body:
+                    return {"ok": False, "action": sub, "message": f"Usage: `/continuous {sub} [@core] <fact>`"}
+                tsess = self._ensure_session_locked(tcore)
                 pinned = sub == "pin"
-                info = sess.remember(arg, pinned=pinned, consolidate_slow=pinned, advance_turn=False)
-                self._save_pad_locked(tag=sub)
+                info = tsess.remember(text_body, pinned=pinned, consolidate_slow=pinned, advance_turn=False)
+                self._save_pad_locked(tag=sub, core_name=tcore)
                 verb = "Pinned core memory" if pinned else ("Superseded memory" if info.get("superseded_anchor_id") else "Stored memory")
-                msg = f"{verb} `{info['anchor_id']}` (bank #{info['bank_id']}, total banks={info['num_banks']}): {arg}"
-                return {"ok": True, "action": sub, "result": info, "message": msg}
+                msg = f"{verb} in `{tcore}` -> `{info['anchor_id']}` (bank #{info['bank_id']}, banks={info['num_banks']}): {text_body}"
+                return {"ok": True, "action": sub, "core": tcore, "result": info, "message": msg}
 
             if sub == "supersede":
-                if "||" not in arg:
-                    return {"ok": False, "action": "supersede", "message": "Usage: `/continuous supersede <old fact> || <new fact>`"}
-                old_p, new_p = [s.strip() for s in arg.split("||", 1)]
+                try:
+                    tcore, body = self._split_target_core_prefix(arg, primary)
+                except ValueError as exc:
+                    return {"ok": False, "action": "supersede", "message": str(exc)}
+                if "||" not in body:
+                    return {"ok": False, "action": "supersede", "message": "Usage: `/continuous supersede [@core] <old fact> || <new fact>`"}
+                old_p, new_p = [s.strip() for s in body.split("||", 1)]
                 if not old_p or not new_p:
                     return {"ok": False, "action": "supersede", "message": "Both old and new facts are required around `||`."}
-                info = sess.supersede(old_p, new_p)
-                self._save_pad_locked(tag="supersede")
-                msg = f"Superseded `{info['anchor_id']}` (prior match cos={info['matched_prior_cos']:.3f}) -> {new_p}"
-                return {"ok": True, "action": "supersede", "result": info, "message": msg}
+                tsess = self._ensure_session_locked(tcore)
+                info = tsess.supersede(old_p, new_p)
+                self._save_pad_locked(tag="supersede", core_name=tcore)
+                msg = f"Superseded in `{tcore}` -> `{info['anchor_id']}` (prior match cos={info['matched_prior_cos']:.3f}) -> {new_p}"
+                return {"ok": True, "action": "supersede", "core": tcore, "result": info, "message": msg}
 
             if sub == "fade":
                 try:
-                    n_turns = int(arg or "10")
+                    tcore, body = self._split_target_core_prefix(arg, primary)
+                    n_turns = int(body or "10")
                 except ValueError:
-                    return {"ok": False, "action": "fade", "message": "Usage: `/continuous fade <integer_turns>`"}
-                pad_st = sess.simulate_turns_passing(n_turns)
-                self._save_pad_locked(tag=f"fade_{n_turns}")
+                    return {"ok": False, "action": "fade", "message": "Usage: `/continuous fade [@core] <integer_turns>`"}
+                tsess = self._ensure_session_locked(tcore)
+                pad_st = tsess.simulate_turns_passing(n_turns)
+                self._save_pad_locked(tag=f"fade_{n_turns}", core_name=tcore)
                 msg = (
-                    f"Simulated +{n_turns} turns (clock t={pad_st['turn']}). "
+                    f"Simulated +{n_turns} turns on `{tcore}` (clock t={pad_st['turn']}). "
                     f"Mean anchor heat={pad_st['mean_anchor_heat']:.3f}, fading={pad_st['fading_anchors']}/{pad_st['num_anchors']}."
                 )
-                return {"ok": True, "action": "fade", "pad": pad_st, "message": msg}
+                return {"ok": True, "action": "fade", "core": tcore, "pad": pad_st, "message": msg}
 
             if sub == "save":
-                tag = arg or "manual"
-                rec = self._save_pad_locked(tag=tag)
-                msg = f"Saved SHA-256 snapshot `v{rec.version}` (`{rec.snapshot_id}`, sha256=`{rec.sha256[:12]}...`)."
-                return {"ok": True, "action": "save", "snapshot": rec.to_dict(), "message": msg}
+                try:
+                    tcore, tag_body = self._split_target_core_prefix(arg, primary)
+                except ValueError as exc:
+                    return {"ok": False, "action": "save", "message": str(exc)}
+                tag = tag_body or "manual"
+                rec = self._save_pad_locked(tag=tag, core_name=tcore)
+                msg = f"Saved SHA-256 snapshot on `{tcore}`: `v{rec.version}` (`{rec.snapshot_id}`, sha256=`{rec.sha256[:12]}...`)."
+                return {"ok": True, "action": "save", "core": tcore, "snapshot": rec.to_dict(), "message": msg}
 
             if sub == "snapshots":
-                snaps = sess.list_snapshots()
+                try:
+                    tcore, _ = self._split_target_core_prefix(arg, primary)
+                except ValueError as exc:
+                    return {"ok": False, "action": "snapshots", "message": str(exc)}
+                tsess = self._ensure_session_locked(tcore)
+                snaps = tsess.list_snapshots()
                 if not snaps:
-                    msg = "No SHA-256 snapshots saved yet. Run `/continuous save`."
+                    msg = f"No SHA-256 snapshots saved yet on `{tcore}`. Run `/continuous save`."
                 else:
-                    lines = ["Saved SHA-256 Continuous Pad Snapshots:"]
+                    lines = [f"Saved SHA-256 Snapshots (`{tcore}`):"]
                     for s in snaps[-15:]:
                         lines.append(f"- `v{s.version}` (`{s.snapshot_id}`) sha256=`{s.sha256[:12]}...` @ {s.created_at}")
                     msg = "\n".join(lines)
-                return {"ok": True, "action": "snapshots", "snapshots": [s.to_dict() for s in snaps], "message": msg}
+                return {"ok": True, "action": "snapshots", "core": tcore, "snapshots": [s.to_dict() for s in snaps], "message": msg}
 
             if sub == "rollback":
+                try:
+                    tcore, vbody = self._split_target_core_prefix(arg, primary)
+                except ValueError as exc:
+                    return {"ok": False, "action": "rollback", "message": str(exc)}
                 ver = None
-                if arg:
+                if vbody:
                     try:
-                        ver = int(arg.lstrip("vV"))
+                        ver = int(vbody.lstrip("vV"))
                     except ValueError:
-                        return {"ok": False, "action": "rollback", "message": "Usage: `/continuous rollback [version]`"}
-                rec = sess.rollback(version=ver, warmup_host=False)
-                manifest = self.pad_dir / "manifest.json"
+                        return {"ok": False, "action": "rollback", "message": "Usage: `/continuous rollback [@core] [version]`"}
+                tsess = self._ensure_session_locked(tcore)
+                rec = tsess.rollback(version=ver, warmup_host=False)
+                manifest = self._core_dir(tcore) / "manifest.json"
                 if manifest.exists():
-                    self._pad_manifest_mtime = manifest.stat().st_mtime
+                    self._core_manifest_mtimes[tcore] = manifest.stat().st_mtime
                 msg = (
-                    f"Rolled back continuous pad to `v{rec.version}` (`{rec.snapshot_id}`, "
-                    f"active memories={len(sess.pad.exact_anchors)})."
+                    f"Rolled back `{tcore}` to `v{rec.version}` (`{rec.snapshot_id}`, "
+                    f"active memories={len(tsess.pad.exact_anchors)})."
                 )
-                return {"ok": True, "action": "rollback", "snapshot": rec.to_dict(), "message": msg}
+                return {"ok": True, "action": "rollback", "core": tcore, "snapshot": rec.to_dict(), "message": msg}
 
             if sub == "window":
                 try:
@@ -1345,11 +1955,12 @@ class ContinuousModeController:
             help_msg = (
                 "Continuous Sinter commands (`/continuous` or `!continuous`):\n"
                 "- `/continuous` — toggle ON/OFF for this scope\n"
-                "- `/continuous on | off | status` — control & inspect live fade/heat state\n"
-                "- `/continuous memories` — list active memories with heat bars\n"
-                "- `/continuous remember <fact>` | `pin <fact>` — store or pin a lived memory\n"
-                "- `/continuous supersede <old> || <new>` — cleanly overwrite an outdated fact\n"
-                "- `/continuous save [tag]` | `snapshots` | `rollback [v]` — SHA-256 checkpoints\n"
+                "- `/continuous on | off | status` — control & inspect live fade/heat & mounted cores\n"
+                "- `/continuous core list | new | persona | use | load | unload | weight | primary | clone | mix | delete`\n"
+                "- `/continuous memories [core]` — list active memories with heat bars\n"
+                "- `/continuous remember [@core] <fact>` | `pin [@core] <fact>` — store or pin a lived memory\n"
+                "- `/continuous supersede [@core] <old> || <new>` — cleanly overwrite an outdated fact\n"
+                "- `/continuous save [@core] [tag]` | `snapshots [@core]` | `rollback [@core] [v]` — SHA-256 checkpoints\n"
                 "- `/continuous window <N>` | `stride <N>` | `trim on|off` — cache-friendly rolling fade controls"
             )
             return {"ok": sub == "help", "action": "help", "message": help_msg}
@@ -1362,24 +1973,33 @@ class ContinuousModeController:
         scope: str | None = None,
         api_format: str = "openai",
     ) -> dict[str, Any]:
-        """Run one continuous proxy turn: smooth graduation + stride-batched cache-safe trim + Adaptive Margin recall.
-
-        Returns ``{"active": bool, "block": str, "recalled_ids": list[str], "graduated": int, "trimmed": int, "turn": int}``.
-        """
+        """Run one continuous proxy turn across all mounted Persona Cores (weighted mix + Adaptive Margin recall)."""
         with self._lock:
             self._load_state_locked()
             sc = self._norm_scope(scope)
             if not self.is_enabled(sc):
-                return {"active": False, "block": "", "recalled_ids": [], "graduated": 0, "trimmed": 0, "turn": 0}
+                return {
+                    "active": False,
+                    "block": "",
+                    "recalled_ids": [],
+                    "active_cores": [],
+                    "graduated": 0,
+                    "trimmed": 0,
+                    "turn": 0,
+                }
 
-            sess = self._ensure_session_locked()
-            sess.pad.step_time_decay()
-            turn = int(sess.pad.turn_counter.item())
+            mounted = self._active_cores_locked(sc)
+            primary = self._primary_core_locked(sc)
+            prim_sess = self._ensure_session_locked(primary)
 
-            # 1. Smoothly graduate older user+assistant turn pairs past recent_window_turns.
-            #    To protect upstream KV prefix caching (Anthropic/OpenAI/vLLM/llama.cpp),
-            #    only trim graduated turns out of payload["messages"] in stride batches of
-            #    trim_stride (leaving the prefix 100% byte-identical on all intermediate turns!).
+            # Advance smooth decay clock gently on every mounted core
+            for c in mounted:
+                cs = self._ensure_session_locked(c["name"])
+                cs.pad.step_time_decay()
+            turn = int(prim_sess.pad.turn_counter.item())
+
+            # 1. Smoothly graduate older user+assistant turn pairs into the PRIMARY write core.
+            #    Trim in stride batches of trim_stride to keep upstream KV prefix cache intact!
             recent_k = self._effective_window_turns()
             stride = self._effective_trim_stride()
             trim_old = self._effective_trim_graduated()
@@ -1390,10 +2010,9 @@ class ContinuousModeController:
 
             msgs = payload.get("messages")
             if isinstance(msgs, list) and len(msgs) > 2 * recent_k + 1:
-                # Identify safe plain-text (user, assistant) exchange pairs before the final user message
                 pairs: list[tuple[int, int]] = []
                 i = 0
-                limit = len(msgs) - 1  # never touch the current active user prompt at msgs[-1]
+                limit = len(msgs) - 1
                 while i + 1 < limit:
                     m_u = msgs[i]
                     m_a = msgs[i + 1]
@@ -1412,9 +2031,6 @@ class ContinuousModeController:
 
                 overflow = len(pairs) - recent_k
                 if overflow > 0:
-                    # Always graduate overflow pairs into M_theta (shadow-graduated),
-                    # but only drop whole stride chunks (floor(overflow / stride) * stride)
-                    # so KV prefix cache stays 100% intact between stride boundaries!
                     trim_pairs_n = ((overflow // stride) * stride) if (trim_old and overflow >= stride) else 0
                     drop_indices: set[int] = set()
                     for p_idx, (idx_u, idx_a) in enumerate(pairs[:overflow]):
@@ -1422,13 +2038,13 @@ class ContinuousModeController:
                         a_txt = _msg_content_text(msgs[idx_a].get("content"))
                         if not u_txt and not a_txt:
                             continue
-                        ex_text = _format_graduated_turn(u_txt, a_txt, max_chars=sess.cfg.max_graduated_chars)
-                        h = hashlib.sha256(ex_text.encode("utf-8")).hexdigest()[:16]
+                        ex_text = _format_graduated_turn(u_txt, a_txt, max_chars=prim_sess.cfg.max_graduated_chars)
+                        h = hashlib.sha256(f"{primary}:{ex_text}".encode("utf-8")).hexdigest()[:16]
                         if h not in grad_set:
-                            sess.remember(
+                            prim_sess.remember(
                                 ex_text,
-                                initial_heat=sess.cfg.graduated_turn_heat,
-                                meta={"kind": "graduated_turn", "scope": sc, "turn": turn},
+                                initial_heat=prim_sess.cfg.graduated_turn_heat,
+                                meta={"kind": "graduated_turn", "scope": sc, "core": primary, "turn": turn},
                                 advance_turn=False,
                             )
                             grad_set.add(h)
@@ -1445,27 +2061,106 @@ class ContinuousModeController:
                         self._state["graduated_hashes"] = graduated_hashes[-512:]
                         self._save_state_locked()
 
-            # 2. Recall & reheat from M_theta using Adaptive Margin Gating
-            rr = sess.recall(user_text, reheat=True)
-            recalled_ids = [str(a["anchor_id"]) for a in rr.exact_anchors]
-            block = ""
-            if rr.exact_anchors:
-                lines = ["[Continuous Lived Memory]"]
-                for a in rr.exact_anchors:
-                    tag = "pinned" if a.get("pinned") else f"heat={a['heat']:.2f}"
-                    lines.append(f"- ({tag}) {a['text']}")
-                block = "\n".join(lines)
+            # 2. Multi-Core Weighted Recall + Cross-Core Adaptive Margin Gating!
+            q_key = prim_sess.encoder.encode_slots([user_text])[0][0]
+            candidates: list[tuple[float, float, str, float, dict[str, Any]]] = []
+            max_avail = 0.0
+            persona_lines: list[str] = []
 
-            # 3. Periodic atomic SHA-256 autosave
+            for c in mounted:
+                cname = c["name"]
+                cweight = float(c["weight"])
+                cs = self._ensure_session_locked(cname)
+                cmeta = self._read_core_meta_locked(cname)
+                pdir = str(cmeta.get("persona") or "").strip()
+                if pdir:
+                    if len(mounted) > 1:
+                        persona_lines.append(f"- [{cname} (weight {cweight:.2f})]: {pdir}")
+                    else:
+                        persona_lines.append(f"- [{cname}]: {pdir}")
+
+                rr = cs.pad.read(
+                    q_key,
+                    reheat=False,  # Reheat only the winning cross-core memories below!
+                    exact_top_k=cs.cfg.recall_top_k,
+                    exact_min_cos=cs.cfg.recall_min_cos,
+                    exact_margin=None,
+                    exact_min_secondary_cos=cs.cfg.recall_min_secondary_cos,
+                    exact_use_heat_weighting=cs.cfg.use_heat_weighting,
+                )
+                max_avail = max(max_avail, float(rr.availability) * min(1.0, cweight))
+                for hit in rr.exact_anchors:
+                    weighted_eff = float(hit["eff_score"]) * cweight
+                    candidates.append((weighted_eff, float(hit["score"]), cname, cweight, hit))
+
+            # Deduplicate identical text across cores & apply cross-core Adaptive Margin Gating
+            candidates.sort(key=lambda x: x[0], reverse=True)
+            winners: list[tuple[float, float, str, float, dict[str, Any]]] = []
+            seen_texts: set[str] = set()
+            max_k = max(int(prim_sess.cfg.recall_top_k), len(mounted))
+            margin = float(prim_sess.cfg.recall_margin)
+            min_sec = float(prim_sess.cfg.recall_min_secondary_cos)
+            top_weighted = candidates[0][0] if candidates else 0.0
+
+            for weff, rcos, cname, cweight, hit in candidates:
+                txt_key = str(hit["text"]).strip().lower()
+                if txt_key in seen_texts:
+                    continue
+                if winners:
+                    # Allow up to 1 strong hit from each mounted core if reasonably close, else apply tight margin
+                    same_core_count = sum(1 for w in winners if w[2] == cname)
+                    eff_margin = margin if same_core_count > 0 else max(margin, 0.14)
+                    if weff < top_weighted - eff_margin or rcos < min_sec:
+                        continue
+                winners.append((weff, rcos, cname, cweight, hit))
+                seen_texts.add(txt_key)
+                if len(winners) >= max_k:
+                    break
+
+            # Reheat winning memories in their own home cores!
+            recalled_ids: list[str] = []
+            reheated_cores: set[str] = set()
+            mem_lines: list[str] = []
+            for _, _, cname, _, hit in winners:
+                cs = self._ensure_session_locked(cname)
+                aid = str(hit["anchor_id"])
+                for anc in cs.pad.exact_anchors:
+                    cs.pad._normalize_anchor_fields(anc)
+                    if anc["anchor_id"] == aid:
+                        anc["recall_count"] = int(anc.get("recall_count", 0)) + 1
+                        if anc.get("pinned"):
+                            anc["heat"] = 1.0
+                        else:
+                            anc["heat"] = min(1.0, float(anc.get("heat", 1.0)) + float(cs.pad.cfg.bank_reheat_boost))
+                        hit["heat"] = round(float(anc["heat"]), 4)
+                        reheated_cores.add(cname)
+                        break
+                recalled_ids.append(f"{cname}:{aid}" if len(mounted) > 1 else aid)
+                htag = "pinned" if hit.get("pinned") else f"heat={hit['heat']:.2f}"
+                ctag = f"{cname}, {htag}" if (len(mounted) > 1 or cname != "default") else htag
+                mem_lines.append(f"- ({ctag}) {hit['text']}")
+
+            block_parts: list[str] = []
+            if persona_lines:
+                block_parts.append("[Active Persona Cores]\n" + "\n".join(persona_lines))
+            if mem_lines:
+                block_parts.append("[Continuous Lived Memory]\n" + "\n".join(mem_lines))
+            block = "\n\n".join(block_parts)
+
+            # 3. Periodic atomic SHA-256 autosave on primary (and any reheated cores)
             if graduated_count > 0 or (self._autosave_every_turns > 0 and turn % self._autosave_every_turns == 0):
-                self._save_pad_locked(tag=f"auto_t{turn}")
+                self._save_pad_locked(tag=f"auto_t{turn}", core_name=primary)
+                for rcn in reheated_cores:
+                    if rcn != primary:
+                        self._save_pad_locked(tag=f"reheat_t{turn}", core_name=rcn)
 
             return {
                 "active": True,
                 "block": block,
                 "recalled_ids": recalled_ids,
+                "active_cores": [f"{c['name']}:{c['weight']:.2f}" for c in mounted],
                 "graduated": graduated_count,
                 "trimmed": trimmed_count,
                 "turn": turn,
-                "availability": round(rr.availability, 4),
+                "availability": round(max_avail, 4),
             }

@@ -589,6 +589,89 @@ def test_stride_cache_friendly_trim_tool_safety_and_dim_migration() -> None:
     print("[PASS] test_stride_cache_friendly_trim_tool_safety_and_dim_migration")
 
 
+def test_persona_cores_stacking_mixing_cloning_and_isolation() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        pad_dir = pathlib.Path(tmp) / "pad"
+        emb = HashNgramEmbedder(dim=128)
+        ctrl = ContinuousModeController(
+            pad_dir,
+            encoder=emb,
+            default_enabled=True,
+            recent_window_turns=1,
+            trim_stride=1,
+        )
+
+        # 1. Create two distinct Persona Cores with voice/role directives
+        r_c = ctrl.execute_command("core new coding Concise systems engineer who tests before committing.")
+        r_h = ctrl.execute_command("core new homelab ROCm and Linux lab specialist watching GPU boundaries.")
+        assert r_c["ok"] and r_h["ok"]
+
+        # 2. Targeted @core writes keep domain memories isolated
+        ctrl.execute_command("pin @coding Always run CPU unit tests before committing diffs.")
+        ctrl.execute_command("remember @coding Sinter uses cache_safe tail injection for hosted APIs.")
+        ctrl.execute_command("remember @homelab NemoChonk runs on GPU 0 through 3 on port 8080; never touch them.")
+
+        # 3. Mount BOTH cores simultaneously with weights (coding primary, homelab secondary)
+        r_use = ctrl.execute_command("core use coding:1.0 + homelab:0.85")
+        assert r_use["ok"] and r_use["primary_core"] == "coding"
+        assert len(r_use["active_cores"]) == 2
+
+        # 4. Multi-core turn recalls across BOTH cores + emits [Active Persona Cores], while graduating ONLY into primary (`coding`)!
+        payload = {
+            "messages": [
+                {"role": "user", "content": "We refactored the parser module to use dataclasses."},
+                {"role": "assistant", "content": "Clean refactor."},
+                {"role": "user", "content": "Next we will check the CLI parser."},
+                {"role": "assistant", "content": "Sounds good."},
+                {"role": "user", "content": "Which GPUs does NemoChonk run on port 8080?"},
+            ]
+        }
+        aug = ctrl.augment_proxy_turn(payload, "Which GPUs does NemoChonk run on port 8080?", scope="global")
+        assert aug["active"] is True
+        assert aug["active_cores"] == ["coding:1.00", "homelab:0.85"]
+        assert "[Active Persona Cores]" in aug["block"]
+        assert "Concise systems engineer" in aug["block"]
+        assert "ROCm and Linux lab specialist" in aug["block"]
+        assert "NemoChonk runs on GPU 0 through 3" in aug["block"]
+        # Graduated coding turn landed in `coding` (primary), NOT in `homelab`!
+        homelab_mems = ctrl.execute_command("memories homelab")["memories"]
+        coding_mems = ctrl.execute_command("memories coding")["memories"]
+        assert all("dataclasses" not in m["text"] for m in homelab_mems)
+        assert any("dataclasses" in m["text"] for m in coding_mems)
+
+        # 5. Live weight dial + unload + clone
+        assert ctrl.execute_command("core weight homelab 0.5")["ok"]
+        r_clone = ctrl.execute_command("core clone coding coding-exp")
+        assert r_clone["ok"] and r_clone["anchors"] == len(coding_mems)
+        ctrl.execute_command("remember @coding-exp Experimental throwaway memory ZZZ.")
+        assert all("ZZZ" not in m["text"] for m in ctrl.execute_command("memories coding")["memories"])
+
+        # 6. Permanent Mix: coding:1.0 + homelab:0.6 -> lab-partner (leaves sources untouched!)
+        r_mix = ctrl.execute_command("core mix coding:1.0 + homelab:0.6 -> lab-partner")
+        assert r_mix["ok"] and r_mix["core"] == "lab-partner"
+        mix_mems = ctrl.execute_command("memories lab-partner")["memories"]
+        assert any("NemoChonk" in m["text"] for m in mix_mems)
+        assert any("cache_safe" in m["text"] for m in mix_mems)
+        assert any(m["pinned"] and "CPU unit tests" in m["text"] for m in mix_mems)
+        # Verify scaled heat from weight 0.6 on non-pinned homelab memory
+        hl_in_mix = [m for m in mix_mems if "NemoChonk" in m["text"]][0]
+        assert hl_in_mix["heat"] <= 0.65
+        assert hl_in_mix["meta"]["source_core"] == "homelab"
+
+        # Switch to the new hybrid core & verify blended persona + persistence across reload!
+        assert ctrl.execute_command("core use lab-partner")["ok"]
+        ctrl2 = ContinuousModeController(pad_dir, encoder=emb)
+        st2 = ctrl2.status_dict(scope="global")
+        assert st2["primary_core"] == "lab-partner"
+        assert "lab-partner" in st2["available_cores"]
+        assert "coding" in st2["active_cores"][0]["persona"] and "homelab" in st2["active_cores"][0]["persona"]
+
+        # 7. Safe delete (non-default succeeds; default blocked)
+        assert ctrl2.execute_command("core delete coding-exp")["ok"] is True
+        assert ctrl2.execute_command("core delete default")["ok"] is False
+    print("[PASS] test_persona_cores_stacking_mixing_cloning_and_isolation")
+
+
 if __name__ == "__main__":
     test_continuous_fade_reheat_core_and_supersession()
     test_adaptive_margin_prevents_entity_bleed()
@@ -596,4 +679,5 @@ if __name__ == "__main__":
     test_sinter_dual_codec_embedder_protocol()
     test_universal_slash_command_gateway_proxy_and_mcp()
     test_stride_cache_friendly_trim_tool_safety_and_dim_migration()
+    test_persona_cores_stacking_mixing_cloning_and_isolation()
     print("\nALL_CONTINUOUS_SESSION_CPU_TESTS_PASSED")

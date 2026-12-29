@@ -1102,6 +1102,20 @@ def _make_gateway_handler(gateway: SinterGateway) -> type[BaseHTTPRequestHandler
             if api_path == "/v1/models":
                 self._gw_send_json(200, gateway.aggregate_models(self.headers, backend_hint=backend_hint))
                 return
+            if api_path == "/api/continuous/cores":
+                if gateway.proxy.multi_user and gateway.proxy.vault_manager is not None:
+                    tok = gateway.proxy._extract_bearer_token(self.headers)
+                    try:
+                        gateway.proxy.vault_manager.authenticate_and_unlock(tok)
+                    except PermissionError:
+                        self._gw_send_json(401, {"error": "unauthorized"})
+                        return
+                qparams = parse_qs(qs)
+                scope = str((qparams.get("scope") or [proj_hint or gateway.config.default_project or "global"])[0])
+                cores = gateway.proxy.continuous.list_cores(scope=scope)
+                st = gateway.proxy.continuous.status_dict(scope=scope)
+                self._gw_send_json(200, {"scope": scope, "enabled": st["enabled"], "primary_core": st["primary_core"], "cores": cores})
+                return
             if api_path == "/api/continuous/status":
                 if gateway.proxy.multi_user and gateway.proxy.vault_manager is not None:
                     tok = gateway.proxy._extract_bearer_token(self.headers)

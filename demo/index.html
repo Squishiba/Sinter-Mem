@@ -3419,8 +3419,11 @@ async function refreshContinuousToggle() {
     if (!res.ok) return;
     const st = await res.json();
     const on = !!st.enabled;
-    const n = (st.pad && st.pad.num_anchors) || 0;
-    btn.textContent = on ? ("Continuous: ON (" + n + ")") : "Continuous: OFF";
+    const n = (st.total_mounted_anchors != null ? st.total_mounted_anchors : ((st.pad && st.pad.num_anchors) || 0));
+    const cores = Array.isArray(st.active_cores) && st.active_cores.length
+      ? st.active_cores.map((c) => c.name).join("+")
+      : "default";
+    btn.textContent = on ? ("Continuous: ON [" + cores + " · " + n + "]") : ("Continuous: OFF [" + cores + "]");
     btn.style.fontWeight = on ? "bold" : "normal";
   } catch (_) {}
 }

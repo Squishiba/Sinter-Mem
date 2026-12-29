@@ -924,6 +924,7 @@ class SinterOpenAIProxy:
             "X-Sinter-Maybe-Skills": ("" if skill_res is None else ",".join(skill_res.maybe_skill_ids)),
             "X-Sinter-Continuous": ("on" if cont_meta.get("active") else "off"),
             "X-Sinter-Continuous-Recalled": ",".join(cont_meta.get("recalled_ids") or []),
+            "X-Sinter-Continuous-Cores": ",".join(cont_meta.get("active_cores") or []),
         }
         if cont_meta.get("graduated"):
             diag_headers["X-Sinter-Continuous-Graduated"] = str(cont_meta["graduated"])
