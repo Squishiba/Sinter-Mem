@@ -397,6 +397,7 @@ def test_universal_slash_command_gateway_proxy_and_mcp() -> None:
             db_path=db_path,
             enable_ui=False,
             continuous_recent_window=2,
+            continuous_trim_stride=1,
             backends=[
                 BackendSpec(
                     name="local",
@@ -504,10 +505,95 @@ def test_universal_slash_command_gateway_proxy_and_mcp() -> None:
     print("[PASS] test_universal_slash_command_gateway_proxy_and_mcp")
 
 
+def test_stride_cache_friendly_trim_tool_safety_and_dim_migration() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        pad_dir = pathlib.Path(tmp) / "pad"
+        emb_128 = HashNgramEmbedder(dim=128)
+        ctrl = ContinuousModeController(
+            pad_dir,
+            encoder=emb_128,
+            default_enabled=True,
+            recent_window_turns=2,
+            trim_stride=2,
+            trim_graduated_messages=True,
+        )
+
+        # 1. Overflow=1 (< stride=2): graduates into M_theta, trims 0 messages (100% prefix cache preserved!)
+        p3 = {
+            "messages": [
+                {"role": "system", "content": "You are helpful."},
+                {"role": "user", "content": "Turn 1 alpha port 4100."},
+                {"role": "assistant", "content": "Noted 4100."},
+                {"role": "user", "content": "Turn 2 beta."},
+                {"role": "assistant", "content": "Noted beta."},
+                {"role": "user", "content": "Turn 3 gamma."},
+                {"role": "assistant", "content": "Noted gamma."},
+                {"role": "user", "content": "Current question?"},
+            ]
+        }
+        m3 = ctrl.augment_proxy_turn(p3, "Current question?", scope="global")
+        assert m3["graduated"] == 1 and m3["trimmed"] == 0, f"Expected shadow graduate before stride, got {m3}"
+        assert len(p3["messages"]) == 8
+
+        # 2. Overflow=2 (== stride=2) with an interleaved tool call/result: trims oldest 2 plain pairs, NEVER touches system or tool msgs!
+        p4 = {
+            "messages": [
+                {"role": "system", "content": "You are helpful."},
+                {"role": "user", "content": "Turn 1 alpha port 4100."},
+                {"role": "assistant", "content": "Noted 4100."},
+                {"role": "user", "content": "Turn 2 beta."},
+                {"role": "assistant", "content": "Noted beta."},
+                {"role": "assistant", "content": "", "tool_calls": [{"id": "tc1", "type": "function", "function": {"name": "ls", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": "tc1", "content": "ok"},
+                {"role": "user", "content": "Turn 3 gamma."},
+                {"role": "assistant", "content": "Noted gamma."},
+                {"role": "user", "content": "Turn 4 delta."},
+                {"role": "assistant", "content": "Noted delta."},
+                {"role": "user", "content": "Recall Turn 1 alpha port 4100 details?"},
+            ]
+        }
+        m4 = ctrl.augment_proxy_turn(p4, "Recall Turn 1 alpha port 4100 details?", scope="global")
+        assert m4["trimmed"] == 4, f"Expected 2 pairs (4 msgs) trimmed at stride boundary, got {m4}"
+        assert p4["messages"][0]["role"] == "system"
+        assert any(m.get("role") == "tool" and m.get("tool_call_id") == "tc1" for m in p4["messages"])
+        assert "4100" in m4["block"]
+
+        # 3. Shadow-graduated mode (/continuous trim off): never trims messages
+        ctrl.execute_command("trim off", scope="global")
+        p_shadow = {
+            "messages": [
+                {"role": "user", "content": "S1"}, {"role": "assistant", "content": "A1"},
+                {"role": "user", "content": "S2"}, {"role": "assistant", "content": "A2"},
+                {"role": "user", "content": "S3"}, {"role": "assistant", "content": "A3"},
+                {"role": "user", "content": "S4"}, {"role": "assistant", "content": "A4"},
+                {"role": "user", "content": "S5"},
+            ]
+        }
+        ms = ctrl.augment_proxy_turn(p_shadow, "S5", scope="global")
+        assert ms["trimmed"] == 0 and len(p_shadow["messages"]) == 9
+
+        # 4. Embedder dimension upgrade (128D -> 256D) auto-migrates losslessly with zero crash!
+        ctrl.execute_command("pin Core preference: dark mode only.", scope="global")
+        ctrl.execute_command("remember Service Z runs on port 5000.", scope="global")
+        ctrl.execute_command("supersede Service Z runs on port 5000. || Service Z runs on port 5050.", scope="global")
+
+        emb_256 = HashNgramEmbedder(dim=256)
+        ctrl_256 = ContinuousModeController(pad_dir, encoder=emb_256)
+        st_256 = ctrl_256.status_dict(scope="global")
+        assert st_256["pad_dim"] == 256
+        mems_256 = ctrl_256.execute_command("memories", scope="global")["memories"]
+        assert any(m["pinned"] and "dark mode" in m["text"] for m in mems_256)
+        sup_m = [m for m in mems_256 if "5050" in m["text"]]
+        assert sup_m and len(sup_m[0]["superseded_history"]) == 1
+        assert "5000" in sup_m[0]["superseded_history"][0]["text"]
+    print("[PASS] test_stride_cache_friendly_trim_tool_safety_and_dim_migration")
+
+
 if __name__ == "__main__":
     test_continuous_fade_reheat_core_and_supersession()
     test_adaptive_margin_prevents_entity_bleed()
     test_local_hf_host_snapshot_stacking_and_hotswap()
     test_sinter_dual_codec_embedder_protocol()
     test_universal_slash_command_gateway_proxy_and_mcp()
+    test_stride_cache_friendly_trim_tool_safety_and_dim_migration()
     print("\nALL_CONTINUOUS_SESSION_CPU_TESTS_PASSED")

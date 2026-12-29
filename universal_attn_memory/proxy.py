@@ -398,7 +398,8 @@ class SinterProxyConfig:
     # Continuous Mode (Stage 3: opt-in per-scope gradual fade + MoE weight-pad)
     continuous_pad_dir: str = ""
     continuous_default_enabled: bool = False
-    continuous_recent_window: int = 6
+    continuous_recent_window: int = 12
+    continuous_trim_stride: int = 6
 
 
 class SinterOpenAIProxy:
@@ -486,6 +487,7 @@ class SinterOpenAIProxy:
             encoder=cont_embedder,
             default_enabled=config.continuous_default_enabled,
             recent_window_turns=config.continuous_recent_window,
+            trim_stride=config.continuous_trim_stride,
         )
 
     def close(self) -> None:

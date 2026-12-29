@@ -162,7 +162,8 @@ class GatewayConfig:
     response_notice: str = "thinking"  # "thinking" | "thinking_always" | "footer" | "off"
     continuous_pad_dir: str = ""
     continuous_enabled: bool = False
-    continuous_recent_window: int = 6
+    continuous_recent_window: int = 12
+    continuous_trim_stride: int = 6
     backends: list[BackendSpec] = field(default_factory=list)
 
 
@@ -270,7 +271,8 @@ def load_gateway_config(path: str | pathlib.Path) -> GatewayConfig:
         response_notice=str(gw.get("response_notice", "thinking")),
         continuous_pad_dir=str(gw.get("continuous_pad_dir", "")),
         continuous_enabled=bool(gw.get("continuous_enabled", False)),
-        continuous_recent_window=int(gw.get("continuous_recent_window", 6)),
+        continuous_recent_window=int(gw.get("continuous_recent_window", 12)),
+        continuous_trim_stride=int(gw.get("continuous_trim_stride", 6)),
         backends=backends,
     )
 
@@ -817,6 +819,7 @@ class SinterGateway:
             continuous_pad_dir=config.continuous_pad_dir,
             continuous_default_enabled=config.continuous_enabled,
             continuous_recent_window=config.continuous_recent_window,
+            continuous_trim_stride=config.continuous_trim_stride,
         )
         self.proxy = SinterOpenAIProxy(px_cfg, semantic_router=self.semantic_router)
 
@@ -1364,11 +1367,13 @@ def _make_gateway_handler(gateway: SinterGateway) -> type[BaseHTTPRequestHandler
                     if api_path == "/api/continuous/config":
                         en = bool(body["enabled"]) if "enabled" in body else gateway.proxy.continuous.is_enabled(scope)
                         win = int(body["recent_window_turns"]) if "recent_window_turns" in body else None
+                        stride = int(body["trim_stride"]) if "trim_stride" in body else None
                         trim = bool(body["trim_graduated_messages"]) if "trim_graduated_messages" in body else None
                         st = gateway.proxy.continuous.set_enabled(
                             en,
                             scope=scope,
                             recent_window_turns=win,
+                            trim_stride=stride,
                             trim_graduated_messages=trim,
                         )
                         self._gw_send_json(200, {"ok": True, **st})

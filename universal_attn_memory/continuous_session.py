@@ -929,7 +929,8 @@ class ContinuousModeController:
         encoder: Any,
         *,
         default_enabled: bool = False,
-        recent_window_turns: int = 6,
+        recent_window_turns: int = 12,
+        trim_stride: int = 6,
         trim_graduated_messages: bool = True,
         autosave_every_turns: int = 5,
     ) -> None:
@@ -939,6 +940,7 @@ class ContinuousModeController:
         self.encoder = encoder
         self._default_enabled = bool(default_enabled)
         self._recent_window_turns = max(1, int(recent_window_turns))
+        self._trim_stride = max(1, int(trim_stride))
         self._trim_graduated_messages = bool(trim_graduated_messages)
         self._autosave_every_turns = max(0, int(autosave_every_turns))
 
@@ -949,6 +951,7 @@ class ContinuousModeController:
             "default_enabled": self._default_enabled,
             "scopes": {},
             "recent_window_turns": None,
+            "trim_stride": None,
             "trim_graduated_messages": None,
             "graduated_hashes": [],
         }
@@ -977,6 +980,8 @@ class ContinuousModeController:
                 self._state["scopes"] = dict(raw.get("scopes") or {})
                 rwt = raw.get("recent_window_turns")
                 self._state["recent_window_turns"] = (max(1, int(rwt)) if rwt is not None else None)
+                tst = raw.get("trim_stride")
+                self._state["trim_stride"] = (max(1, int(tst)) if tst is not None else None)
                 tgm = raw.get("trim_graduated_messages")
                 self._state["trim_graduated_messages"] = (bool(tgm) if tgm is not None else None)
                 self._state["graduated_hashes"] = list(raw.get("graduated_hashes") or [])[-512:]
@@ -997,9 +1002,66 @@ class ContinuousModeController:
         v = self._state.get("recent_window_turns")
         return max(1, int(v)) if v is not None else self._recent_window_turns
 
+    def _effective_trim_stride(self) -> int:
+        v = self._state.get("trim_stride")
+        return max(1, int(v)) if v is not None else self._trim_stride
+
     def _effective_trim_graduated(self) -> bool:
         v = self._state.get("trim_graduated_messages")
         return bool(v) if v is not None else self._trim_graduated_messages
+
+    def _migrate_pad_dimension_locked(self, old_sess: ContinuousSinterSession) -> ContinuousSinterSession:
+        """Losslessly re-index active anchors into a fresh pad when embedder dimension changes."""
+        old_dim = int(old_sess.pad.cfg.canonical_dim)
+        old_turn = int(old_sess.pad.turn_counter.item())
+        old_anchors = [old_sess.pad._normalize_anchor_fields(dict(a)) for a in old_sess.pad.exact_anchors]
+        old_window = list(old_sess.recent_turns)
+
+        sess_cfg = ContinuousSessionConfig(
+            recent_window_turns=self._effective_window_turns(),
+            autosave_every_turns=self._autosave_every_turns,
+        )
+        new_sess = ContinuousSinterSession(
+            encoder=self.encoder,
+            pad_dir=self.pad_dir,
+            session_config=sess_cfg,
+            device="cpu",
+        )
+        new_sess.pad.turn_counter.fill_(old_turn)
+        new_sess.recent_turns = old_window
+
+        for anc in old_anchors:
+            txt = str(anc.get("text") or "").strip()
+            if not txt:
+                continue
+            slots = new_sess.encoder.encode_slots([txt])[0]
+            new_sess.pad.write(
+                slots[0],
+                slots,
+                exact_fact_text=txt,
+                exact_fact_meta=dict(anc.get("meta") or {}),
+                anchor_id=str(anc["anchor_id"]),
+                pinned=bool(anc.get("pinned", False)),
+                initial_heat=float(anc.get("heat", 1.0)),
+                advance_turn=False,
+                consolidate_slow=bool(anc.get("core", False) or anc.get("pinned", False)),
+            )
+            # Preserve exact historical metadata (recall_count, created_turn, superseded_history, heat)
+            for na in new_sess.pad.exact_anchors:
+                if na.get("anchor_id") == anc["anchor_id"]:
+                    na["turn"] = int(anc.get("turn", old_turn))
+                    na["created_turn"] = int(anc.get("created_turn", old_turn))
+                    na["recall_count"] = int(anc.get("recall_count", 0))
+                    na["core"] = bool(anc.get("core", False))
+                    na["heat"] = 1.0 if na["pinned"] else float(anc.get("heat", 1.0))
+                    na["superseded_history"] = list(anc.get("superseded_history") or [])
+                    break
+
+        new_sess.save_checkpoint(
+            tag=f"migrated_dim_{old_dim}_to_{new_sess.encoder.dim}",
+            metrics={"migrated_from_dim": old_dim, "migrated_to_dim": new_sess.encoder.dim, "anchors": len(old_anchors)},
+        )
+        return new_sess
 
     def _ensure_session_locked(self) -> ContinuousSinterSession:
         manifest = self.pad_dir / "manifest.json"
@@ -1009,17 +1071,21 @@ class ContinuousModeController:
                 recent_window_turns=self._effective_window_turns(),
                 autosave_every_turns=self._autosave_every_turns,
             )
-            self._session = ContinuousSinterSession.open(
+            loaded = ContinuousSinterSession.open(
                 self.pad_dir,
                 encoder=self.encoder,
                 session_config=sess_cfg,
                 device="cpu",
             )
-            self._pad_manifest_mtime = cur_mt
+            target_dim = int(EmbedderPadAdapter(self.encoder).dim)
+            if int(loaded.pad.cfg.canonical_dim) != target_dim:
+                loaded = self._migrate_pad_dimension_locked(loaded)
+            self._session = loaded
+            self._pad_manifest_mtime = manifest.stat().st_mtime if manifest.exists() else -1.0
         return self._session
 
     def _save_pad_locked(self, tag: str = "continuous") -> Any:
-        sess = self._ensure_session_locked()
+        sess = self._session if self._session is not None else self._ensure_session_locked()
         rec = sess.save_checkpoint(tag=tag)
         manifest = self.pad_dir / "manifest.json"
         if manifest.exists():
@@ -1047,6 +1113,7 @@ class ContinuousModeController:
         *,
         scope: str | None = None,
         recent_window_turns: int | None = None,
+        trim_stride: int | None = None,
         trim_graduated_messages: bool | None = None,
     ) -> dict[str, Any]:
         with self._lock:
@@ -1057,6 +1124,8 @@ class ContinuousModeController:
             self._state["scopes"] = scopes
             if recent_window_turns is not None:
                 self._state["recent_window_turns"] = max(1, int(recent_window_turns))
+            if trim_stride is not None:
+                self._state["trim_stride"] = max(1, int(trim_stride))
             if trim_graduated_messages is not None:
                 self._state["trim_graduated_messages"] = bool(trim_graduated_messages)
             self._save_state_locked()
@@ -1074,9 +1143,11 @@ class ContinuousModeController:
                 "scope": sc,
                 "scopes": dict(self._state.get("scopes") or {}),
                 "recent_window_turns": self._effective_window_turns(),
+                "trim_stride": self._effective_trim_stride(),
                 "trim_graduated_messages": self._effective_trim_graduated(),
                 "pad_dir": str(self.pad_dir),
                 "encoder": self.encoder.name if hasattr(self.encoder, "name") else type(self.encoder).__name__,
+                "pad_dim": int(sess.pad.cfg.canonical_dim),
                 "pad": pad_st,
                 "snapshot_count": len(snaps),
                 "latest_snapshot": (snaps[-1].snapshot_id if snaps else None),
@@ -1243,6 +1314,34 @@ class ContinuousModeController:
                 st = self.set_enabled(self.is_enabled(sc), scope=sc, recent_window_turns=w)
                 return {"ok": True, "action": "window", "message": f"Rolling verbatim window set to **{w} turns**.", "status": st}
 
+            if sub == "stride":
+                try:
+                    s = int(arg)
+                    if s < 1:
+                        raise ValueError()
+                except ValueError:
+                    return {"ok": False, "action": "stride", "message": "Usage: `/continuous stride <turns>=1`"}
+                st = self.set_enabled(self.is_enabled(sc), scope=sc, trim_stride=s)
+                return {
+                    "ok": True,
+                    "action": "stride",
+                    "message": f"Cache-friendly trim stride set to **{s} turns** (trims in batches of {s} to preserve KV prefix cache).",
+                    "status": st,
+                }
+
+            if sub == "trim":
+                val_s = arg.strip().lower()
+                if val_s not in ("on", "off", "true", "false"):
+                    return {"ok": False, "action": "trim", "message": "Usage: `/continuous trim on | off`"}
+                trim_v = val_s in ("on", "true")
+                st = self.set_enabled(self.is_enabled(sc), scope=sc, trim_graduated_messages=trim_v)
+                mode_desc = (
+                    f"stride-batched trimming ON (stride={st['trim_stride']})"
+                    if trim_v
+                    else "shadow-graduated mode (0 prefix-cache disruption)"
+                )
+                return {"ok": True, "action": "trim", "message": f"Graduated message trimming: **{mode_desc}**.", "status": st}
+
             help_msg = (
                 "Continuous Sinter commands (`/continuous` or `!continuous`):\n"
                 "- `/continuous` — toggle ON/OFF for this scope\n"
@@ -1251,7 +1350,7 @@ class ContinuousModeController:
                 "- `/continuous remember <fact>` | `pin <fact>` — store or pin a lived memory\n"
                 "- `/continuous supersede <old> || <new>` — cleanly overwrite an outdated fact\n"
                 "- `/continuous save [tag]` | `snapshots` | `rollback [v]` — SHA-256 checkpoints\n"
-                "- `/continuous window <N>` — set verbatim turns kept before smooth graduation"
+                "- `/continuous window <N>` | `stride <N>` | `trim on|off` — cache-friendly rolling fade controls"
             )
             return {"ok": sub == "help", "action": "help", "message": help_msg}
 
@@ -1263,7 +1362,7 @@ class ContinuousModeController:
         scope: str | None = None,
         api_format: str = "openai",
     ) -> dict[str, Any]:
-        """Run one continuous proxy turn: smooth graduation of older turns + decay + Adaptive Margin recall.
+        """Run one continuous proxy turn: smooth graduation + stride-batched cache-safe trim + Adaptive Margin recall.
 
         Returns ``{"active": bool, "block": str, "recalled_ids": list[str], "graduated": int, "trimmed": int, "turn": int}``.
         """
@@ -1277,8 +1376,12 @@ class ContinuousModeController:
             sess.pad.step_time_decay()
             turn = int(sess.pad.turn_counter.item())
 
-            # 1. Smoothly graduate older user+assistant turn pairs past recent_window_turns (zero compaction cliff!)
+            # 1. Smoothly graduate older user+assistant turn pairs past recent_window_turns.
+            #    To protect upstream KV prefix caching (Anthropic/OpenAI/vLLM/llama.cpp),
+            #    only trim graduated turns out of payload["messages"] in stride batches of
+            #    trim_stride (leaving the prefix 100% byte-identical on all intermediate turns!).
             recent_k = self._effective_window_turns()
+            stride = self._effective_trim_stride()
             trim_old = self._effective_trim_graduated()
             graduated_hashes: list[str] = list(self._state.get("graduated_hashes") or [])
             grad_set = set(graduated_hashes)
@@ -1309,8 +1412,12 @@ class ContinuousModeController:
 
                 overflow = len(pairs) - recent_k
                 if overflow > 0:
+                    # Always graduate overflow pairs into M_theta (shadow-graduated),
+                    # but only drop whole stride chunks (floor(overflow / stride) * stride)
+                    # so KV prefix cache stays 100% intact between stride boundaries!
+                    trim_pairs_n = ((overflow // stride) * stride) if (trim_old and overflow >= stride) else 0
                     drop_indices: set[int] = set()
-                    for idx_u, idx_a in pairs[:overflow]:
+                    for p_idx, (idx_u, idx_a) in enumerate(pairs[:overflow]):
                         u_txt = _msg_content_text(msgs[idx_u].get("content"))
                         a_txt = _msg_content_text(msgs[idx_a].get("content"))
                         if not u_txt and not a_txt:
@@ -1327,7 +1434,7 @@ class ContinuousModeController:
                             grad_set.add(h)
                             graduated_hashes.append(h)
                             graduated_count += 1
-                        if trim_old:
+                        if p_idx < trim_pairs_n:
                             drop_indices.add(idx_u)
                             drop_indices.add(idx_a)
 
