@@ -1,0 +1,354 @@
+# SPDX-License-Identifier: Apache-2.0
+"""CPU unit tests for Stage 3 ContinuousSinterSession, gradual fade, rollback & hot-swap."""
+
+from __future__ import annotations
+
+import pathlib
+import sys
+import tempfile
+import types
+
+import numpy as np
+import torch
+from torch import nn
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from universal_attn_memory import (
+    ContinuousSessionConfig,
+    ContinuousSinterSession,
+    EmbedderPadAdapter,
+    HashNgramEmbedder,
+    PadConfig,
+    PersistentMoEWeightPad,
+    SemanticSidecarRouter,
+    SinterCodecConfig,
+    SinterDualCodec,
+    SinterDualCodecEmbedder,
+    StoredLesson,
+)
+from universal_attn_memory.continuous_session import _encode_messages_for_branch
+from universal_attn_memory.state_snapshot import SystemDelimiters
+
+
+class _TinyEncoderBackbone(nn.Module):
+    def __init__(self, vocab_size: int = 256, dim: int = 32) -> None:
+        super().__init__()
+        self.emb = nn.Embedding(vocab_size, dim)
+
+    def forward(self, input_ids: torch.Tensor, attention_mask: torch.Tensor | None = None):
+        return types.SimpleNamespace(last_hidden_state=self.emb(input_ids))
+
+
+class _TinyTokenizer:
+    def __call__(self, texts, padding=True, truncation=True, max_length=128, return_tensors="pt"):
+        rows = []
+        for t in texts:
+            ids = [1 + (ord(c) % 250) for c in t[:max_length]] or [1]
+            rows.append(ids)
+        ml = max(len(r) for r in rows)
+        inp = torch.zeros((len(rows), ml), dtype=torch.long)
+        msk = torch.zeros((len(rows), ml), dtype=torch.long)
+        for i, r in enumerate(rows):
+            inp[i, : len(r)] = torch.tensor(r, dtype=torch.long)
+            msk[i, : len(r)] = 1
+        return {"input_ids": inp, "attention_mask": msk}
+
+
+class _TinyCacheLayer:
+    def __init__(self) -> None:
+        self.keys = torch.zeros((1, 2, 0, 8))
+        self.values = torch.zeros((1, 2, 0, 8))
+
+    def update(self, k: torch.Tensor, v: torch.Tensor) -> None:
+        if self.keys.numel() == 0:
+            self.keys = k.clone()
+            self.values = v.clone()
+        else:
+            self.keys = torch.cat((self.keys, k), dim=2)
+            self.values = torch.cat((self.values, v), dim=2)
+
+
+class _TinyCache:
+    def __init__(self, num_layers: int = 2) -> None:
+        self.layers = [_TinyCacheLayer() for _ in range(num_layers)]
+
+
+class _FakeLM(nn.Module):
+    """Minimal autoregressive toy model compatible with UnifiedStateSnapshotEngine."""
+
+    def __init__(self, model_id: str, vocab_size: int = 128, num_layers: int = 2) -> None:
+        super().__init__()
+        try:
+            from transformers import PretrainedConfig
+
+            self.config = PretrainedConfig(
+                _name_or_path=model_id,
+                architectures=["TinyTestForCausalLM"],
+                num_hidden_layers=num_layers,
+                hidden_size=16,
+                num_attention_heads=2,
+                num_key_value_heads=2,
+                head_dim=8,
+                layer_types=["full_attention"] * num_layers,
+            )
+        except Exception:
+            self.config = types.SimpleNamespace(
+                _name_or_path=model_id,
+                architectures=["TinyTestForCausalLM"],
+                num_hidden_layers=num_layers,
+                hidden_size=16,
+                num_attention_heads=2,
+                num_key_value_heads=2,
+                head_dim=8,
+                layer_types=["full_attention"] * num_layers,
+                per_layer_config=None,
+            )
+            self.config.get_text_config = lambda decoder=True: self.config
+        self.emb = nn.Embedding(vocab_size, 16)
+        self.k_proj = nn.Linear(16, 16, bias=False)
+        self.v_proj = nn.Linear(16, 16, bias=False)
+        self.lm_head = nn.Linear(16, vocab_size, bias=False)
+        self.num_layers = num_layers
+        self.last_past_len = 0
+
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        attention_mask: torch.Tensor | None = None,
+        past_key_values=None,
+        cache_position=None,
+        use_cache: bool = True,
+    ):
+        b, t = input_ids.shape
+        h = self.emb(input_ids)
+        pkv = past_key_values if past_key_values is not None else _TinyCache(self.num_layers)
+        if past_key_values is not None and hasattr(past_key_values, "layers") and past_key_values.layers:
+            k0 = getattr(past_key_values.layers[0], "keys", None)
+            self.last_past_len = int(k0.shape[2]) if isinstance(k0, torch.Tensor) and k0.numel() > 0 else 0
+        else:
+            self.last_past_len = 0
+        for lid in range(self.num_layers):
+            k = self.k_proj(h).view(b, t, 2, 8).transpose(1, 2)
+            v = self.v_proj(h).view(b, t, 2, 8).transpose(1, 2)
+            if lid < len(pkv.layers):
+                pkv.layers[lid].update(k, v)
+        logits = self.lm_head(h)
+        # Emit EOS (token 2) quickly after 2 generated tokens
+        logits[:, :, 2] += 10.0 if self.last_past_len > 25 else 0.0
+        return types.SimpleNamespace(logits=logits, past_key_values=pkv)
+
+
+class _FakeChatTok:
+    def __init__(self, implicit_sys: bool = False) -> None:
+        self.bos_token_id = 1
+        self.eos_token_id = 2
+        self.pad_token_id = 0
+        self.implicit_sys = implicit_sys
+
+    def encode(self, text: str, add_special_tokens: bool = True) -> list[int]:
+        body = [10 + (ord(c) % 100) for c in text[:24]] or [11]
+        return ([1] + body) if add_special_tokens else body
+
+    def decode(self, ids, skip_special_tokens: bool = True) -> str:
+        return f"reply_{len(ids)}toks"
+
+    def apply_chat_template(self, messages, tokenize: bool = True, add_generation_prompt: bool = True):
+        out = [1]
+        has_sys = any(m["role"] == "system" for m in messages)
+        if self.implicit_sys and not has_sys:
+            out.extend([3, 4, 55, 56, 5])  # implicit default system block!
+        for m in messages:
+            if m["role"] == "system":
+                out.extend([3, 4])
+                out.extend(self.encode(m["content"], add_special_tokens=False))
+                out.append(5)
+            elif m["role"] == "user":
+                out.extend([6])
+                out.extend(self.encode(m["content"], add_special_tokens=False))
+                out.append(7)
+            else:
+                out.extend([8])
+                out.extend(self.encode(m["content"], add_special_tokens=False))
+                out.append(9)
+        if add_generation_prompt:
+            out.append(8)
+        return out
+
+
+def test_continuous_fade_reheat_core_and_supersession() -> None:
+    torch.manual_seed(0)
+    with tempfile.TemporaryDirectory() as tmp:
+        emb = HashNgramEmbedder(dim=128)
+        sess = ContinuousSinterSession.open(
+            tmp,
+            encoder=emb,
+            pad_config=PadConfig(num_slots=8, canonical_dim=128, max_banks=16, bank_heat_decay=0.90),
+            session_config=ContinuousSessionConfig(
+                recent_window_turns=2,
+                recall_min_cos=0.20,
+                recall_margin=0.06,
+                recall_min_secondary_cos=0.45,
+            ),
+        )
+        sess.attach_callable_host(lambda mems, hist, q: f"MEM={len(mems)}|HIST={len(hist)}|Q={q}")
+
+        # 1. Remember normal fact + pinned core identity fact
+        r1 = sess.remember("Kira Novak is allergic to peanuts.")
+        r2 = sess.remember("User prefers dark mode and concise answers.", pinned=True)
+        assert r1["anchor_id"] != r2["anchor_id"]
+
+        # 2. Simulate 20 turns passing -> normal fact fades smoothly, pinned stays 1.0!
+        st = sess.simulate_turns_passing(20)
+        mems = {m["anchor_id"]: m for m in sess.list_memories()}
+        assert mems[r2["anchor_id"]]["heat"] == 1.0, "Pinned memory must never fade"
+        assert mems[r1["anchor_id"]]["heat"] < 0.25, f"Expected smooth fade, got {mems[r1['anchor_id']]['heat']}"
+        assert st["fading_anchors"] >= 1
+
+        # 3. Direct recall reheats the faded memory & after 3 recalls promotes it to CORE (W_slow)!
+        h_prev = mems[r1["anchor_id"]]["heat"]
+        for _ in range(3):
+            rr = sess.recall("Is Kira Novak allergic to peanuts?", reheat=True)
+            assert rr.exact_anchors and rr.exact_anchors[0]["anchor_id"] == r1["anchor_id"]
+        mems_after = {m["anchor_id"]: m for m in sess.list_memories()}
+        assert mems_after[r1["anchor_id"]]["heat"] > h_prev + 0.30, "Recall must reheat memory"
+        assert mems_after[r1["anchor_id"]]["core"] is True, "3 recalls must promote to core / W_slow"
+        assert sess.pad.slow_bank.write_count.item() >= 1
+
+        # 4. Explicit supersession overwrites in place & logs history
+        sup = sess.supersede(
+            "Kira Novak is allergic to peanuts.",
+            "Kira Novak is allergic to shellfish, not peanuts.",
+        )
+        assert sup["anchor_id"] == r1["anchor_id"]
+        mems_sup = {m["anchor_id"]: m for m in sess.list_memories()}
+        assert "shellfish" in mems_sup[r1["anchor_id"]]["text"]
+        assert len(mems_sup[r1["anchor_id"]]["superseded_history"]) == 1
+        assert "peanuts" in mems_sup[r1["anchor_id"]]["superseded_history"][0]["text"]
+
+        # 5. Rolling window gradual graduation (no compaction cliff!)
+        res1 = sess.chat("We chose PostgreSQL 16 for the billing cluster.")
+        assert res1.graduated_turn is None
+        res2 = sess.chat("The CI runner uses port 9091 for Prometheus.")
+        assert res2.graduated_turn is None
+        res3 = sess.chat("Let's deploy on Friday morning.")
+        assert res3.graduated_turn is not None, "Oldest turn must graduate smoothly into M_theta!"
+        assert "PostgreSQL 16" in res3.graduated_turn["text"]
+        assert len(sess.recent_turns) == 2
+
+        # Even after rolling out of the recent window, Turn 1 is still recallable via M_theta!
+        rr_grad = sess.recall("Which database did we choose for the billing cluster?")
+        assert any("PostgreSQL 16" in a["text"] for a in rr_grad.exact_anchors)
+
+        # 6. SHA-256 atomic save -> reopen -> rollback!
+        snap_v1 = sess.save_checkpoint(tag="clean_v1")
+        sess.remember("Corrupted hallucinated nonsense fact XYZ999.")
+        snap_v2 = sess.save_checkpoint(tag="after_bad_write")
+        assert snap_v2.version == snap_v1.version + 1
+
+        reopened = ContinuousSinterSession.open(tmp, encoder=emb)
+        assert len(reopened.recent_turns) == 2
+        assert any("XYZ999" in m["text"] for m in reopened.list_memories())
+
+        reopened.rollback(version=snap_v1.version)
+        assert not any("XYZ999" in m["text"] for m in reopened.list_memories())
+        assert any("shellfish" in m["text"] for m in reopened.list_memories())
+    print("[PASS] test_continuous_fade_reheat_core_and_supersession")
+
+
+def test_adaptive_margin_prevents_entity_bleed() -> None:
+    d = 32
+    pad = PersistentMoEWeightPad(PadConfig(num_slots=4, canonical_dim=d, max_banks=8))
+    # Create 3 controlled keys: q matches A tightly (0.95), B tightly (0.92), C loosely (0.60)
+    k_q = torch.zeros(d); k_q[0] = 1.0
+    k_a = torch.zeros(d); k_a[0] = 0.95; k_a[1] = (1 - 0.95**2) ** 0.5
+    k_b = torch.zeros(d); k_b[0] = 0.92; k_b[2] = (1 - 0.92**2) ** 0.5
+    k_c = torch.zeros(d); k_c[0] = 0.60; k_c[3] = (1 - 0.60**2) ** 0.5
+
+    pad.write(k_a, k_a.unsqueeze(0).expand(4, -1), exact_fact_text="Finn Hale dog is Biscuit.")
+    pad.write(k_c, k_c.unsqueeze(0).expand(4, -1), exact_fact_text="Ines Vukovic dog is Pippin.")
+
+    # Narrow single-fact query: C is 0.35 below A -> Adaptive Margin Gating keeps ONLY A!
+    rr_narrow = pad.read(k_q, reheat=False, exact_top_k=3, exact_min_cos=0.35, exact_margin=0.06, exact_min_secondary_cos=0.55)
+    assert len(rr_narrow.exact_anchors) == 1
+    assert "Biscuit" in rr_narrow.exact_anchors[0]["text"]
+
+    # Add sibling B within 0.03 of A -> Adaptive Margin Gating keeps A + B, still excludes C!
+    pad.write(k_b, k_b.unsqueeze(0).expand(4, -1), exact_fact_text="Finn Hale drinks green tea.", supersede_cos=0.99)
+    rr_broad = pad.read(k_q, reheat=False, exact_top_k=3, exact_min_cos=0.35, exact_margin=0.06, exact_min_secondary_cos=0.55)
+    assert len(rr_broad.exact_anchors) == 2
+    texts = {a["text"] for a in rr_broad.exact_anchors}
+    assert "Finn Hale dog is Biscuit." in texts and "Finn Hale drinks green tea." in texts
+    print("[PASS] test_adaptive_margin_prevents_entity_bleed")
+
+
+def test_local_hf_host_snapshot_stacking_and_hotswap() -> None:
+    torch.manual_seed(7)
+    emb = HashNgramEmbedder(dim=64)
+    sess = ContinuousSinterSession(
+        encoder=emb,
+        pad_config=PadConfig(num_slots=4, canonical_dim=64, max_banks=8),
+        session_config=ContinuousSessionConfig(recall_min_cos=0.20, max_new_tokens=4),
+    )
+    sess.remember("Orion Vance owns a dog named Nova.")
+
+    # Attach Host A (Ministral-style: no implicit system block)
+    model_a = _FakeLM("HostModelA-3B")
+    tok_a = _FakeChatTok(implicit_sys=False)
+    rep_a = sess.attach_host(model_a, tok_a, host_name="HostModelA-3B", device="cpu")
+    assert rep_a.snapshots_captured == 1
+    res_a = sess.chat("What is Orion Vance dog named?")
+    assert res_a.snapshots_stacked == 1
+    assert model_a.last_past_len > 0
+
+    # Hot-swap to Host B (Llama-style: implicit default system block stripped cleanly!)
+    model_b = _FakeLM("HostModelB-3B")
+    tok_b = _FakeChatTok(implicit_sys=True)
+    delims_b = SystemDelimiters(sys_open_ids=[1, 3, 4], sys_close_ids=[5], bos_len=1, family="llama")
+    stripped = _encode_messages_for_branch(
+        tok_b, [{"role": "user", "content": "hi"}], delims_b, has_stacked_snapshots=True
+    )
+    assert stripped[0] == 6, f"Expected user turn header 6 after stripping implicit sys block, got {stripped}"
+
+    rep_b = sess.attach_host(model_b, tok_b, host_name="HostModelB-3B", device="cpu")
+    assert rep_b.model_fingerprint != rep_a.model_fingerprint
+    assert rep_b.snapshots_captured == 1
+    res_b = sess.chat("What is Orion Vance dog named?")
+    assert res_b.snapshots_stacked == 1
+    assert model_b.last_past_len > 0
+    print("[PASS] test_local_hf_host_snapshot_stacking_and_hotswap")
+
+
+def test_sinter_dual_codec_embedder_protocol() -> None:
+    torch.manual_seed(3)
+    cfg = SinterCodecConfig(backbone_name="tiny", canonical_dim=32, num_slots=6, unfreeze_top_layers=0)
+    codec = SinterDualCodec(_TinyEncoderBackbone(dim=32), cfg)
+    emb = SinterDualCodecEmbedder(codec, _TinyTokenizer(), device="cpu")
+    vecs = emb.encode(["Finn Hale owns Biscuit.", "What is Finn Hale's dog?"])
+    assert isinstance(vecs, np.ndarray) and vecs.shape == (2, 32)
+    norms = np.linalg.norm(vecs, axis=-1)
+    assert np.allclose(norms, 1.0, atol=1e-4)
+
+    # Plug directly into Sinter's native SemanticSidecarRouter!
+    router = SemanticSidecarRouter(embedder=emb)
+    lessons = [
+        StoredLesson(
+            lesson_id="L1",
+            rule="Finn Hale owns a golden retriever named Biscuit.",
+            applicable=["Finn Hale owns a golden retriever named Biscuit."],
+        )
+    ]
+    res = router.route_lessons("Finn Hale owns a golden retriever named Biscuit.", lessons)
+    assert res is not None and "L1" in res.scores
+    assert res.scores["L1"].score > 0.5
+    print("[PASS] test_sinter_dual_codec_embedder_protocol")
+
+
+if __name__ == "__main__":
+    test_continuous_fade_reheat_core_and_supersession()
+    test_adaptive_margin_prevents_entity_bleed()
+    test_local_hf_host_snapshot_stacking_and_hotswap()
+    test_sinter_dual_codec_embedder_protocol()
+    print("\nALL_CONTINUOUS_SESSION_CPU_TESTS_PASSED")
