@@ -3,10 +3,14 @@
 
 from __future__ import annotations
 
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
 import pathlib
 import sys
 import tempfile
+import threading
 import types
+import urllib.request
 
 import numpy as np
 import torch
@@ -17,17 +21,24 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from universal_attn_memory import (
+    BackendSpec,
+    ContinuousModeController,
     ContinuousSessionConfig,
     ContinuousSinterSession,
     EmbedderPadAdapter,
+    GatewayConfig,
     HashNgramEmbedder,
+    MCP_PROMPTS,
     PadConfig,
     PersistentMoEWeightPad,
     SemanticSidecarRouter,
     SinterCodecConfig,
     SinterDualCodec,
     SinterDualCodecEmbedder,
+    SinterMCPServer,
     StoredLesson,
+    create_gateway_server,
+    parse_continuous_command,
 )
 from universal_attn_memory.continuous_session import _encode_messages_for_branch
 from universal_attn_memory.state_snapshot import SystemDelimiters
@@ -346,9 +357,157 @@ def test_sinter_dual_codec_embedder_protocol() -> None:
     print("[PASS] test_sinter_dual_codec_embedder_protocol")
 
 
+def test_universal_slash_command_gateway_proxy_and_mcp() -> None:
+    assert parse_continuous_command("/continuous") == ("toggle", "")
+    assert parse_continuous_command("!continuous on") == ("on", "")
+    assert parse_continuous_command("  /CONTINUOUS remember Port 8742  ") == ("remember", "Port 8742")
+    assert parse_continuous_command("hello world") is None
+
+    with tempfile.TemporaryDirectory() as tmp:
+        db_path = str(pathlib.Path(tmp) / "sinter.db")
+        upstream_hits: list[dict] = []
+
+        class _FakeUpstream(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(n).decode("utf-8"))
+                upstream_hits.append(body)
+                resp = json.dumps({
+                    "id": "up-1",
+                    "object": "chat.completion",
+                    "choices": [{"index": 0, "message": {"role": "assistant", "content": "upstream-ok"}, "finish_reason": "stop"}],
+                }).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(resp)))
+                self.end_headers()
+                self.wfile.write(resp)
+
+        up_srv = ThreadingHTTPServer(("127.0.0.1", 0), _FakeUpstream)
+        up_port = up_srv.server_address[1]
+        threading.Thread(target=up_srv.serve_forever, daemon=True).start()
+
+        emb = HashNgramEmbedder(dim=128)
+        gw_cfg = GatewayConfig(
+            host="127.0.0.1",
+            port=0,
+            db_path=db_path,
+            enable_ui=False,
+            continuous_recent_window=2,
+            backends=[
+                BackendSpec(
+                    name="local",
+                    upstream=f"http://127.0.0.1:{up_port}",
+                    protocol="openai",
+                    models=["local-3b"],
+                    default=True,
+                    kv_memory="off",
+                )
+            ],
+        )
+        gw_srv, gw = create_gateway_server(gw_cfg, embedder=emb)
+        gw_port = gw_srv.server_address[1]
+        threading.Thread(target=gw_srv.serve_forever, daemon=True).start()
+        mcp = SinterMCPServer(db_path=db_path, embedder=emb)
+
+        try:
+            def _post(path: str, payload: dict) -> tuple[int, dict, bytes]:
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{gw_port}{path}",
+                    data=json.dumps(payload).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=5) as r:
+                    return r.status, dict(r.headers.items()), r.read()
+
+            # 1. MCP advertises prompts + exposes /sinter:continuous prompt & sinter_continuous tool
+            init_res = mcp.handle_jsonrpc({"jsonrpc": "2.0", "id": 1, "method": "initialize"})["result"]
+            assert "prompts" in init_res["capabilities"]
+            prompts = mcp.handle_jsonrpc({"jsonrpc": "2.0", "id": 2, "method": "prompts/list"})["result"]["prompts"]
+            assert any(p["name"] == "continuous" for p in prompts) and len(MCP_PROMPTS) >= 1
+
+            # 2. Toggle ON via MCP prompt -> Gateway immediately sees ON (cross-process sync!)
+            pget = mcp.handle_jsonrpc({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "prompts/get",
+                "params": {"name": "continuous", "arguments": {"args": "on"}},
+            })["result"]
+            assert "ON" in pget["messages"][0]["content"]["text"]
+            assert gw.proxy.continuous.is_enabled("global") is True
+
+            # 3. Store memory via MCP tool -> visible to Gateway immediately
+            mcp.call_tool("sinter_continuous", {"action": "remember", "text": "Project Helios runs on port 7741."})
+
+            # 4. Wire commands (/continuous & !continuous) intercept with 0 upstream LLM calls (JSON + SSE + Anthropic)
+            before_hits = len(upstream_hits)
+            st1, h1, raw1 = _post("/v1/chat/completions", {
+                "model": "local-3b",
+                "messages": [{"role": "user", "content": "!continuous status"}],
+            })
+            assert st1 == 200 and h1.get("X-Sinter-Skipped") == "continuous_command"
+            assert "Continuous Sinter: **ON**" in json.loads(raw1)["choices"][0]["message"]["content"]
+
+            st2, _, raw2 = _post("/v1/chat/completions", {
+                "model": "local-3b",
+                "stream": True,
+                "messages": [{"role": "user", "content": "/continuous memories"}],
+            })
+            assert st2 == 200 and b"Project Helios runs on port 7741." in raw2 and b"[DONE]" in raw2
+
+            st3, _, raw3 = _post("/v1/messages", {
+                "model": "local-3b",
+                "stream": True,
+                "messages": [{"role": "user", "content": "!continuous status"}],
+            })
+            assert st3 == 200 and b"event: message_stop" in raw3
+            assert len(upstream_hits) == before_hits, "Wire commands must use 0 upstream tokens!"
+
+            # 5. Real chat turn with Continuous ON: graduates old turns beyond window=2 & recalls memory cache-safely!
+            st4, h4, _ = _post("/v1/chat/completions", {
+                "model": "local-3b",
+                "messages": [
+                    {"role": "user", "content": "Our canary cluster codename is OBSIDIAN-FOX."},
+                    {"role": "assistant", "content": "Got it, canary cluster is OBSIDIAN-FOX."},
+                    {"role": "user", "content": "Staging runs on Tuesday."},
+                    {"role": "assistant", "content": "Noted."},
+                    {"role": "user", "content": "Check billing logs."},
+                    {"role": "assistant", "content": "Logs look clean."},
+                    {"role": "user", "content": "Which port does Project Helios run on?"},
+                ],
+            })
+            assert st4 == 200 and len(upstream_hits) == 1
+            assert h4.get("X-Sinter-Continuous") == "on"
+            assert int(h4.get("X-Sinter-Continuous-Graduated", "0")) >= 1
+            forwarded_msgs = upstream_hits[-1]["messages"]
+            # Oldest turn trimmed out of raw messages & graduated into M_theta, while Helios memory injected in tail!
+            assert len(forwarded_msgs) < 7
+            assert "7741" in forwarded_msgs[-1]["content"]
+
+            # 6. HTTP control API (/api/continuous/status & /api/continuous/command)
+            with urllib.request.urlopen(f"http://127.0.0.1:{gw_port}/api/continuous/status", timeout=5) as r:
+                st_api = json.loads(r.read().decode("utf-8"))
+            assert st_api["enabled"] is True and st_api["pad"]["num_anchors"] >= 2
+
+            st5, _, raw5 = _post("/api/continuous/command", {"command": "off"})
+            assert st5 == 200 and json.loads(raw5)["enabled"] is False
+            assert mcp.continuous.is_enabled("global") is False
+        finally:
+            mcp.close()
+            gw_srv.shutdown()
+            gw.close()
+            up_srv.shutdown()
+    print("[PASS] test_universal_slash_command_gateway_proxy_and_mcp")
+
+
 if __name__ == "__main__":
     test_continuous_fade_reheat_core_and_supersession()
     test_adaptive_margin_prevents_entity_bleed()
     test_local_hf_host_snapshot_stacking_and_hotswap()
     test_sinter_dual_codec_embedder_protocol()
+    test_universal_slash_command_gateway_proxy_and_mcp()
     print("\nALL_CONTINUOUS_SESSION_CPU_TESTS_PASSED")

@@ -160,6 +160,9 @@ class GatewayConfig:
     ui_default_tab: str = "db"
     timeout_s: float = 120.0
     response_notice: str = "thinking"  # "thinking" | "thinking_always" | "footer" | "off"
+    continuous_pad_dir: str = ""
+    continuous_enabled: bool = False
+    continuous_recent_window: int = 6
     backends: list[BackendSpec] = field(default_factory=list)
 
 
@@ -265,6 +268,9 @@ def load_gateway_config(path: str | pathlib.Path) -> GatewayConfig:
         ui_default_tab=str(gw.get("ui_default_tab", "db")),
         timeout_s=float(gw.get("timeout_s", 120.0)),
         response_notice=str(gw.get("response_notice", "thinking")),
+        continuous_pad_dir=str(gw.get("continuous_pad_dir", "")),
+        continuous_enabled=bool(gw.get("continuous_enabled", False)),
+        continuous_recent_window=int(gw.get("continuous_recent_window", 6)),
         backends=backends,
     )
 
@@ -808,6 +814,9 @@ class SinterGateway:
             idle_timeout_s=config.idle_timeout_s,
             injection_mode=config.injection_mode,
             router_mode=("semantic" if self.semantic_router is not None else "keyword"),
+            continuous_pad_dir=config.continuous_pad_dir,
+            continuous_default_enabled=config.continuous_enabled,
+            continuous_recent_window=config.continuous_recent_window,
         )
         self.proxy = SinterOpenAIProxy(px_cfg, semantic_router=self.semantic_router)
 
@@ -1090,6 +1099,20 @@ def _make_gateway_handler(gateway: SinterGateway) -> type[BaseHTTPRequestHandler
             if api_path == "/v1/models":
                 self._gw_send_json(200, gateway.aggregate_models(self.headers, backend_hint=backend_hint))
                 return
+            if api_path == "/api/continuous/status":
+                if gateway.proxy.multi_user and gateway.proxy.vault_manager is not None:
+                    tok = gateway.proxy._extract_bearer_token(self.headers)
+                    try:
+                        gateway.proxy.vault_manager.authenticate_and_unlock(tok)
+                    except PermissionError:
+                        self._gw_send_json(401, {"error": "unauthorized"})
+                        return
+                qparams = parse_qs(qs)
+                scope = str((qparams.get("scope") or [proj_hint or gateway.config.default_project or "global"])[0])
+                st = gateway.proxy.continuous.status_dict(scope=scope)
+                mems = gateway.proxy.continuous.execute_command("memories", scope=scope).get("memories", [])
+                self._gw_send_json(200, {**st, "memories": mems[:30]})
+                return
             if api_path == "/api/activity":
                 uid: str | None = None
                 if gateway.proxy.multi_user and gateway.proxy.vault_manager is not None:
@@ -1324,6 +1347,39 @@ def _make_gateway_handler(gateway: SinterGateway) -> type[BaseHTTPRequestHandler
                 )
                 return
 
+            if api_path in ("/api/continuous/command", "/api/continuous/config"):
+                if gateway.proxy.multi_user and gateway.proxy.vault_manager is not None:
+                    tok = gateway.proxy._extract_bearer_token(self.headers)
+                    try:
+                        gateway.proxy.vault_manager.authenticate_and_unlock(tok)
+                    except PermissionError:
+                        self._gw_send_json(401, {"error": "unauthorized"})
+                        return
+                try:
+                    length = int(self.headers.get("Content-Length", "0"))
+                    body = json.loads(self.rfile.read(length).decode("utf-8")) if length > 0 else {}
+                    if not isinstance(body, dict):
+                        raise ValueError("JSON body must be an object")
+                    scope = str(body.get("scope") or proj_hint or gateway.config.default_project or "global")
+                    if api_path == "/api/continuous/config":
+                        en = bool(body["enabled"]) if "enabled" in body else gateway.proxy.continuous.is_enabled(scope)
+                        win = int(body["recent_window_turns"]) if "recent_window_turns" in body else None
+                        trim = bool(body["trim_graduated_messages"]) if "trim_graduated_messages" in body else None
+                        st = gateway.proxy.continuous.set_enabled(
+                            en,
+                            scope=scope,
+                            recent_window_turns=win,
+                            trim_graduated_messages=trim,
+                        )
+                        self._gw_send_json(200, {"ok": True, **st})
+                    else:
+                        cmd = str(body.get("command") or "toggle")
+                        res = gateway.proxy.continuous.execute_command(cmd, scope=scope)
+                        self._gw_send_json(200, res)
+                except Exception as exc:
+                    self._gw_send_json(400, {"error": str(exc)})
+                return
+
             if api_path == "/api/activity/config":
                 if gateway.proxy.multi_user and gateway.proxy.vault_manager is not None:
                     tok = gateway.proxy._extract_bearer_token(self.headers)
@@ -1371,6 +1427,37 @@ def _make_gateway_handler(gateway: SinterGateway) -> type[BaseHTTPRequestHandler
                 except PermissionError:
                     self._gw_send_json(401, {"error": "unauthorized"})
                     return
+
+            cont_cmd = gateway.proxy.maybe_handle_continuous_command(
+                payload,
+                self.headers,
+                api_format=api_fmt,
+                project_override=proj_hint,
+            )
+            if cont_cmd is not None:
+                ct, raw_reply, cmd_diag = cont_cmd
+                gateway.activity.record({
+                    "event": "continuous_cmd",
+                    "model": str(payload.get("model") or "sinter-continuous"),
+                    "backend": "sinter-local",
+                    "project": cmd_diag.get("X-Sinter-Project") or "global",
+                    "api_format": api_fmt,
+                    "latency_ms": 0.5,
+                    "behaviors": [],
+                    "facts": [],
+                    "skills": [],
+                    "maybe_skills": [],
+                    "kv_mode": cmd_diag.get("X-Sinter-Continuous", "off"),
+                    "user_id": (user_session.user_id if user_session is not None else "local"),
+                })
+                self.send_response(200)
+                self.send_header("Content-Type", ct)
+                self.send_header("Content-Length", str(len(raw_reply)))
+                for k, v in cmd_diag.items():
+                    self.send_header(k, v)
+                self.end_headers()
+                self.wfile.write(raw_reply)
+                return
 
             hdr_backend = self.headers.get("X-Sinter-Backend")
             eff_backend_hint = backend_hint or (str(hdr_backend).strip() if hdr_backend else None)

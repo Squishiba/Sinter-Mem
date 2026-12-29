@@ -61,10 +61,13 @@ from .canonical_bridge import (
     deterministic_slot_pool,
 )
 from .continuous_session import (
+    ContinuousModeController,
     ContinuousSessionConfig,
     ContinuousSinterSession,
     ContinuousTurnResult,
     HostWarmupReport,
+    format_continuous_wire_response,
+    parse_continuous_command,
 )
 from .moe_weight_pad import (
     NeuralMemoryBank,
@@ -149,6 +152,7 @@ from .lifecycle import (
     compute_retention,
 )
 from .mcp_server import (
+    MCP_PROMPTS,
     MCP_PROTOCOL_VERSION,
     MCP_TOOLS,
     SinterMCPServer,
@@ -274,6 +278,7 @@ __all__ = [
     "CompileReport",
     "CompiledArtifactRef",
     "ConflictCandidate",
+    "ContinuousModeController",
     "ContinuousSessionConfig",
     "ContinuousSinterSession",
     "ContinuousTurnResult",
@@ -317,6 +322,7 @@ __all__ = [
     "LESSON_STATUSES",
     "LIFECYCLE_FORMAT",
     "LifecycleReport",
+    "MCP_PROMPTS",
     "MCP_PROTOCOL_VERSION",
     "MCP_TOOLS",
     "MEMORY_TYPES",
@@ -413,6 +419,7 @@ __all__ = [
     "extract_window_features",
     "fingerprint_from_model_name",
     "format_connect_snippet",
+    "format_continuous_wire_response",
     "format_shell_env",
     "format_sinter_notice",
     "format_verification_table",
@@ -424,6 +431,7 @@ __all__ = [
     "load_skills_dir",
     "make_openai_distill_fn",
     "parse_backend_cli_spec",
+    "parse_continuous_command",
     "parse_distill_response",
     "parse_gateway_route",
     "parse_skill_md",

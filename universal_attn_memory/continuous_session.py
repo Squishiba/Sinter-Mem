@@ -23,8 +23,11 @@ abrupt context-compaction cliffs or per-model bridge training:
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
+import hashlib
 import json
 from pathlib import Path
+import re
+import threading
 import time
 from typing import Any, Callable, Sequence
 
@@ -758,3 +761,604 @@ class ContinuousSinterSession:
         else:
             rows.sort(key=lambda r: (1 if r["pinned"] else 0, r["heat"], r["turn"]), reverse=True)
         return rows
+
+
+_CONTINUOUS_CMD_RE = re.compile(r"^\s*([/!])continuous(?:\s+(.*))?$", re.IGNORECASE | re.DOTALL)
+
+
+def parse_continuous_command(text: str) -> tuple[str, str] | None:
+    """Parse ``/continuous ...`` or ``!continuous ...`` into ``(subcommand, argument)``.
+
+    Returns ``None`` if ``text`` is not a continuous-mode control command.
+    Bare ``/continuous`` or ``!continuous`` maps to ``("toggle", "")``.
+    """
+    m = _CONTINUOUS_CMD_RE.match(str(text or ""))
+    if not m:
+        return None
+    rest = (m.group(2) or "").strip()
+    if not rest:
+        return ("toggle", "")
+    parts = rest.split(None, 1)
+    sub = parts[0].strip().lower()
+    arg = parts[1].strip() if len(parts) > 1 else ""
+    return (sub, arg)
+
+
+def _heat_bar_text(heat: float, width: int = 8) -> str:
+    h = min(1.0, max(0.0, float(heat)))
+    filled = int(round(h * width))
+    return "[" + ("#" * filled) + ("-" * (width - filled)) + f"] {h:.2f}"
+
+
+def _msg_content_text(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, dict) and item.get("type") in ("text", "input_text", "output_text"):
+                parts.append(str(item.get("text") or ""))
+            elif isinstance(item, str):
+                parts.append(item)
+        return "\n".join(p for p in parts if p)
+    return ""
+
+
+def _is_plain_text_msg(msg: dict[str, Any]) -> bool:
+    """True when a chat message is a plain user/assistant turn (not a tool call/result)."""
+    role = str(msg.get("role") or "")
+    if role not in ("user", "assistant"):
+        return False
+    if msg.get("tool_calls") or msg.get("function_call") or msg.get("tool_call_id"):
+        return False
+    content = msg.get("content")
+    if isinstance(content, list):
+        for blk in content:
+            if isinstance(blk, dict) and blk.get("type") in ("tool_use", "tool_result"):
+                return False
+    return True
+
+
+def format_continuous_wire_response(
+    text: str,
+    *,
+    api_format: str = "openai",
+    stream: bool = False,
+    model: str = "sinter-continuous",
+) -> tuple[str, bytes]:
+    """Build a 0-upstream-token OpenAI/Anthropic/Responses JSON or SSE HTTP reply."""
+    now = int(time.time())
+    rid = f"sinter-cont-{now}"
+    if api_format == "anthropic":
+        if stream:
+            events = [
+                f"event: message_start\ndata: {json.dumps({'type': 'message_start', 'message': {'id': rid, 'type': 'message', 'role': 'assistant', 'model': model, 'content': [], 'stop_reason': None, 'usage': {'input_tokens': 0, 'output_tokens': 0}}})}\n\n",
+                f"event: content_block_start\ndata: {json.dumps({'type': 'content_block_start', 'index': 0, 'content_block': {'type': 'text', 'text': ''}})}\n\n",
+                f"event: content_block_delta\ndata: {json.dumps({'type': 'content_block_delta', 'index': 0, 'delta': {'type': 'text_delta', 'text': text}})}\n\n",
+                f"event: content_block_stop\ndata: {json.dumps({'type': 'content_block_stop', 'index': 0})}\n\n",
+                f"event: message_delta\ndata: {json.dumps({'type': 'message_delta', 'delta': {'stop_reason': 'end_turn'}, 'usage': {'output_tokens': 0}})}\n\n",
+                f"event: message_stop\ndata: {json.dumps({'type': 'message_stop'})}\n\n",
+            ]
+            return "text/event-stream; charset=utf-8", "".join(events).encode("utf-8")
+        body = {
+            "id": rid,
+            "type": "message",
+            "role": "assistant",
+            "model": model,
+            "content": [{"type": "text", "text": text}],
+            "stop_reason": "end_turn",
+            "usage": {"input_tokens": 0, "output_tokens": 0},
+        }
+        return "application/json", json.dumps(body).encode("utf-8")
+
+    if api_format == "responses":
+        body = {
+            "id": rid,
+            "object": "response",
+            "created_at": now,
+            "status": "completed",
+            "model": model,
+            "output": [
+                {
+                    "id": f"msg-{now}",
+                    "type": "message",
+                    "role": "assistant",
+                    "status": "completed",
+                    "content": [{"type": "output_text", "text": text}],
+                }
+            ],
+            "output_text": text,
+            "usage": {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0},
+        }
+        if stream:
+            sse = (
+                f"event: response.output_text.delta\ndata: {json.dumps({'type': 'response.output_text.delta', 'delta': text})}\n\n"
+                f"event: response.completed\ndata: {json.dumps({'type': 'response.completed', 'response': body})}\n\n"
+            )
+            return "text/event-stream; charset=utf-8", sse.encode("utf-8")
+        return "application/json", json.dumps(body).encode("utf-8")
+
+    # Standard OpenAI /v1/chat/completions
+    if stream:
+        c1 = {
+            "id": rid,
+            "object": "chat.completion.chunk",
+            "created": now,
+            "model": model,
+            "choices": [{"index": 0, "delta": {"role": "assistant", "content": text}, "finish_reason": None}],
+        }
+        c2 = {
+            "id": rid,
+            "object": "chat.completion.chunk",
+            "created": now,
+            "model": model,
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+        }
+        sse = f"data: {json.dumps(c1)}\n\ndata: {json.dumps(c2)}\n\ndata: [DONE]\n\n"
+        return "text/event-stream; charset=utf-8", sse.encode("utf-8")
+
+    body = {
+        "id": rid,
+        "object": "chat.completion",
+        "created": now,
+        "model": model,
+        "choices": [
+            {
+                "index": 0,
+                "message": {"role": "assistant", "content": text},
+                "finish_reason": "stop",
+            }
+        ],
+        "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+    }
+    return "application/json", json.dumps(body).encode("utf-8")
+
+
+class ContinuousModeController:
+    """Cross-process shared controller powering ``/continuous`` across Proxy, Gateway UI, and MCP.
+
+    Stores toggle state in ``<pad_dir>/continuous_state.json`` and lived memory
+    weights in ``<pad_dir>`` via SHA-256 ``VersionedPadCheckpointStore``, so
+    toggling Continuous Mode in ``sinter-mcp`` is immediately visible to
+    ``sinter-gateway`` (and vice versa) with zero per-harness plugins.
+    """
+
+    def __init__(
+        self,
+        pad_dir: str | Path,
+        encoder: Any,
+        *,
+        default_enabled: bool = False,
+        recent_window_turns: int = 6,
+        trim_graduated_messages: bool = True,
+        autosave_every_turns: int = 5,
+    ) -> None:
+        self.pad_dir = Path(pad_dir)
+        self.pad_dir.mkdir(parents=True, exist_ok=True)
+        self.state_path = self.pad_dir / "continuous_state.json"
+        self.encoder = encoder
+        self._default_enabled = bool(default_enabled)
+        self._recent_window_turns = max(1, int(recent_window_turns))
+        self._trim_graduated_messages = bool(trim_graduated_messages)
+        self._autosave_every_turns = max(0, int(autosave_every_turns))
+
+        self._lock = threading.RLock()
+        self._state_mtime: float = -1.0
+        self._pad_manifest_mtime: float = -1.0
+        self._state: dict[str, Any] = {
+            "default_enabled": self._default_enabled,
+            "scopes": {},
+            "recent_window_turns": None,
+            "trim_graduated_messages": None,
+            "graduated_hashes": [],
+        }
+        self._session: ContinuousSinterSession | None = None
+        self._load_state_locked(force=True)
+
+    @classmethod
+    def default_pad_dir_for_db(cls, db_path: str | Path) -> Path:
+        p = Path(str(db_path or "sinter.db"))
+        parent = p.parent if str(p.parent) not in ("", ".") else Path.cwd()
+        return parent / f"{p.stem}_continuous_pad"
+
+    def _load_state_locked(self, *, force: bool = False) -> None:
+        if not self.state_path.exists():
+            return
+        try:
+            mt = self.state_path.stat().st_mtime
+        except OSError:
+            return
+        if not force and mt == self._state_mtime:
+            return
+        try:
+            raw = json.loads(self.state_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                self._state["default_enabled"] = bool(raw.get("default_enabled", self._default_enabled))
+                self._state["scopes"] = dict(raw.get("scopes") or {})
+                rwt = raw.get("recent_window_turns")
+                self._state["recent_window_turns"] = (max(1, int(rwt)) if rwt is not None else None)
+                tgm = raw.get("trim_graduated_messages")
+                self._state["trim_graduated_messages"] = (bool(tgm) if tgm is not None else None)
+                self._state["graduated_hashes"] = list(raw.get("graduated_hashes") or [])[-512:]
+                self._state_mtime = mt
+        except Exception:
+            pass
+
+    def _save_state_locked(self) -> None:
+        tmp = self.state_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(self._state, indent=2), encoding="utf-8")
+        tmp.replace(self.state_path)
+        try:
+            self._state_mtime = self.state_path.stat().st_mtime
+        except OSError:
+            pass
+
+    def _effective_window_turns(self) -> int:
+        v = self._state.get("recent_window_turns")
+        return max(1, int(v)) if v is not None else self._recent_window_turns
+
+    def _effective_trim_graduated(self) -> bool:
+        v = self._state.get("trim_graduated_messages")
+        return bool(v) if v is not None else self._trim_graduated_messages
+
+    def _ensure_session_locked(self) -> ContinuousSinterSession:
+        manifest = self.pad_dir / "manifest.json"
+        cur_mt = manifest.stat().st_mtime if manifest.exists() else -1.0
+        if self._session is None or (cur_mt > 0 and cur_mt != self._pad_manifest_mtime):
+            sess_cfg = ContinuousSessionConfig(
+                recent_window_turns=self._effective_window_turns(),
+                autosave_every_turns=self._autosave_every_turns,
+            )
+            self._session = ContinuousSinterSession.open(
+                self.pad_dir,
+                encoder=self.encoder,
+                session_config=sess_cfg,
+                device="cpu",
+            )
+            self._pad_manifest_mtime = cur_mt
+        return self._session
+
+    def _save_pad_locked(self, tag: str = "continuous") -> Any:
+        sess = self._ensure_session_locked()
+        rec = sess.save_checkpoint(tag=tag)
+        manifest = self.pad_dir / "manifest.json"
+        if manifest.exists():
+            self._pad_manifest_mtime = manifest.stat().st_mtime
+        return rec
+
+    def _norm_scope(self, scope: str | None) -> str:
+        s = str(scope or "global").strip()
+        return s if s else "global"
+
+    def is_enabled(self, scope: str | None = None) -> bool:
+        with self._lock:
+            self._load_state_locked()
+            sc = self._norm_scope(scope)
+            scopes = self._state.get("scopes") or {}
+            if sc in scopes:
+                return bool(scopes[sc])
+            if "global" in scopes:
+                return bool(scopes["global"])
+            return bool(self._state.get("default_enabled", self._default_enabled))
+
+    def set_enabled(
+        self,
+        enabled: bool,
+        *,
+        scope: str | None = None,
+        recent_window_turns: int | None = None,
+        trim_graduated_messages: bool | None = None,
+    ) -> dict[str, Any]:
+        with self._lock:
+            self._load_state_locked()
+            sc = self._norm_scope(scope)
+            scopes = dict(self._state.get("scopes") or {})
+            scopes[sc] = bool(enabled)
+            self._state["scopes"] = scopes
+            if recent_window_turns is not None:
+                self._state["recent_window_turns"] = max(1, int(recent_window_turns))
+            if trim_graduated_messages is not None:
+                self._state["trim_graduated_messages"] = bool(trim_graduated_messages)
+            self._save_state_locked()
+            return self.status_dict(scope=sc)
+
+    def status_dict(self, *, scope: str | None = None) -> dict[str, Any]:
+        with self._lock:
+            self._load_state_locked()
+            sc = self._norm_scope(scope)
+            sess = self._ensure_session_locked()
+            pad_st = sess.pad.status_summary()
+            snaps = sess.list_snapshots()
+            return {
+                "enabled": self.is_enabled(sc),
+                "scope": sc,
+                "scopes": dict(self._state.get("scopes") or {}),
+                "recent_window_turns": self._effective_window_turns(),
+                "trim_graduated_messages": self._effective_trim_graduated(),
+                "pad_dir": str(self.pad_dir),
+                "encoder": self.encoder.name if hasattr(self.encoder, "name") else type(self.encoder).__name__,
+                "pad": pad_st,
+                "snapshot_count": len(snaps),
+                "latest_snapshot": (snaps[-1].snapshot_id if snaps else None),
+            }
+
+    def execute_command(self, raw_command: str, *, scope: str | None = None) -> dict[str, Any]:
+        """Execute a ``/continuous`` / ``!continuous`` command (or subcommand string) and return structured + human reply."""
+        sc = self._norm_scope(scope)
+        parsed = parse_continuous_command(raw_command)
+        if parsed is None:
+            stripped = str(raw_command or "").strip()
+            if not stripped:
+                sub, arg = ("toggle", "")
+            else:
+                parts = stripped.split(None, 1)
+                sub = parts[0].strip().lower()
+                arg = parts[1].strip() if len(parts) > 1 else ""
+        else:
+            sub, arg = parsed
+
+        with self._lock:
+            self._load_state_locked()
+            sess = self._ensure_session_locked()
+
+            if sub in ("toggle", ""):
+                new_val = not self.is_enabled(sc)
+                st = self.set_enabled(new_val, scope=sc)
+                pad = st["pad"]
+                msg = (
+                    f"Continuous Sinter is now **{'ON' if new_val else 'OFF'}** (scope: `{sc}`).\n"
+                    f"Turn: {pad['turn']} | Active memories: {pad['num_anchors']} "
+                    f"(fading: {pad['fading_anchors']}, pinned: {pad['pinned_anchors']}) | "
+                    f"MoE banks: {pad['num_banks']} | Rolling window: {st['recent_window_turns']} turns."
+                )
+                return {"ok": True, "action": "toggle", "enabled": new_val, "message": msg, "status": st}
+
+            if sub in ("on", "enable", "true", "1"):
+                st = self.set_enabled(True, scope=sc)
+                pad = st["pad"]
+                msg = (
+                    f"Continuous Sinter is now **ON** (scope: `{sc}`).\n"
+                    f"Older turns past {st['recent_window_turns']} will graduate smoothly into the weight-pad "
+                    f"(active memories: {pad['num_anchors']}, MoE banks: {pad['num_banks']})."
+                )
+                return {"ok": True, "action": "on", "enabled": True, "message": msg, "status": st}
+
+            if sub in ("off", "disable", "false", "0"):
+                st = self.set_enabled(False, scope=sc)
+                msg = (
+                    f"Continuous Sinter is now **OFF** (scope: `{sc}`). "
+                    f"Your lived pad remains safely saved on disk ({st['pad']['num_anchors']} memories)."
+                )
+                return {"ok": True, "action": "off", "enabled": False, "message": msg, "status": st}
+
+            if sub == "status":
+                st = self.status_dict(scope=sc)
+                pad = st["pad"]
+                msg = (
+                    f"Continuous Sinter: **{'ON' if st['enabled'] else 'OFF'}** (scope: `{sc}`)\n"
+                    f"- Turn clock: {pad['turn']} | Rolling window: {st['recent_window_turns']} turns\n"
+                    f"- MoE banks: {pad['num_banks']} (mean heat {pad['mean_bank_heat']:.2f}) | W_slow writes: {pad['slow_writes']}\n"
+                    f"- Memories: {pad['num_anchors']} (pinned={pad['pinned_anchors']}, core={pad['core_anchors']}, "
+                    f"fading={pad['fading_anchors']}, superseded={pad['superseded_revisions']}, mean heat={pad['mean_anchor_heat']:.2f})\n"
+                    f"- Snapshots: {st['snapshot_count']} (latest: {st['latest_snapshot'] or 'none'})"
+                )
+                return {"ok": True, "action": "status", "enabled": st["enabled"], "message": msg, "status": st}
+
+            if sub in ("memories", "list"):
+                mems = sess.list_memories()
+                if not mems:
+                    msg = "No continuous memories stored yet. Use `/continuous remember <fact>` or chat with Continuous Mode ON."
+                else:
+                    lines = [f"Continuous Memories ({len(mems)} total):"]
+                    for m in mems[:20]:
+                        flags = []
+                        if m["pinned"]:
+                            flags.append("PIN")
+                        if m["core"]:
+                            flags.append("CORE")
+                        if m["superseded_history"]:
+                            flags.append(f"rev+{len(m['superseded_history'])}")
+                        ftag = f" [{' '.join(flags)}]" if flags else ""
+                        lines.append(
+                            f"- `{m['anchor_id']}` {_heat_bar_text(m['heat'])} (recalls={m['recall_count']}){ftag}: {m['text']}"
+                        )
+                    msg = "\n".join(lines)
+                return {"ok": True, "action": "memories", "memories": mems, "message": msg}
+
+            if sub in ("remember", "pin"):
+                if not arg:
+                    return {"ok": False, "action": sub, "message": f"Usage: `/continuous {sub} <fact>`"}
+                pinned = sub == "pin"
+                info = sess.remember(arg, pinned=pinned, consolidate_slow=pinned, advance_turn=False)
+                self._save_pad_locked(tag=sub)
+                verb = "Pinned core memory" if pinned else ("Superseded memory" if info.get("superseded_anchor_id") else "Stored memory")
+                msg = f"{verb} `{info['anchor_id']}` (bank #{info['bank_id']}, total banks={info['num_banks']}): {arg}"
+                return {"ok": True, "action": sub, "result": info, "message": msg}
+
+            if sub == "supersede":
+                if "||" not in arg:
+                    return {"ok": False, "action": "supersede", "message": "Usage: `/continuous supersede <old fact> || <new fact>`"}
+                old_p, new_p = [s.strip() for s in arg.split("||", 1)]
+                if not old_p or not new_p:
+                    return {"ok": False, "action": "supersede", "message": "Both old and new facts are required around `||`."}
+                info = sess.supersede(old_p, new_p)
+                self._save_pad_locked(tag="supersede")
+                msg = f"Superseded `{info['anchor_id']}` (prior match cos={info['matched_prior_cos']:.3f}) -> {new_p}"
+                return {"ok": True, "action": "supersede", "result": info, "message": msg}
+
+            if sub == "fade":
+                try:
+                    n_turns = int(arg or "10")
+                except ValueError:
+                    return {"ok": False, "action": "fade", "message": "Usage: `/continuous fade <integer_turns>`"}
+                pad_st = sess.simulate_turns_passing(n_turns)
+                self._save_pad_locked(tag=f"fade_{n_turns}")
+                msg = (
+                    f"Simulated +{n_turns} turns (clock t={pad_st['turn']}). "
+                    f"Mean anchor heat={pad_st['mean_anchor_heat']:.3f}, fading={pad_st['fading_anchors']}/{pad_st['num_anchors']}."
+                )
+                return {"ok": True, "action": "fade", "pad": pad_st, "message": msg}
+
+            if sub == "save":
+                tag = arg or "manual"
+                rec = self._save_pad_locked(tag=tag)
+                msg = f"Saved SHA-256 snapshot `v{rec.version}` (`{rec.snapshot_id}`, sha256=`{rec.sha256[:12]}...`)."
+                return {"ok": True, "action": "save", "snapshot": rec.to_dict(), "message": msg}
+
+            if sub == "snapshots":
+                snaps = sess.list_snapshots()
+                if not snaps:
+                    msg = "No SHA-256 snapshots saved yet. Run `/continuous save`."
+                else:
+                    lines = ["Saved SHA-256 Continuous Pad Snapshots:"]
+                    for s in snaps[-15:]:
+                        lines.append(f"- `v{s.version}` (`{s.snapshot_id}`) sha256=`{s.sha256[:12]}...` @ {s.created_at}")
+                    msg = "\n".join(lines)
+                return {"ok": True, "action": "snapshots", "snapshots": [s.to_dict() for s in snaps], "message": msg}
+
+            if sub == "rollback":
+                ver = None
+                if arg:
+                    try:
+                        ver = int(arg.lstrip("vV"))
+                    except ValueError:
+                        return {"ok": False, "action": "rollback", "message": "Usage: `/continuous rollback [version]`"}
+                rec = sess.rollback(version=ver, warmup_host=False)
+                manifest = self.pad_dir / "manifest.json"
+                if manifest.exists():
+                    self._pad_manifest_mtime = manifest.stat().st_mtime
+                msg = (
+                    f"Rolled back continuous pad to `v{rec.version}` (`{rec.snapshot_id}`, "
+                    f"active memories={len(sess.pad.exact_anchors)})."
+                )
+                return {"ok": True, "action": "rollback", "snapshot": rec.to_dict(), "message": msg}
+
+            if sub == "window":
+                try:
+                    w = int(arg)
+                    if w < 1:
+                        raise ValueError()
+                except ValueError:
+                    return {"ok": False, "action": "window", "message": "Usage: `/continuous window <turns>=1`"}
+                st = self.set_enabled(self.is_enabled(sc), scope=sc, recent_window_turns=w)
+                return {"ok": True, "action": "window", "message": f"Rolling verbatim window set to **{w} turns**.", "status": st}
+
+            help_msg = (
+                "Continuous Sinter commands (`/continuous` or `!continuous`):\n"
+                "- `/continuous` — toggle ON/OFF for this scope\n"
+                "- `/continuous on | off | status` — control & inspect live fade/heat state\n"
+                "- `/continuous memories` — list active memories with heat bars\n"
+                "- `/continuous remember <fact>` | `pin <fact>` — store or pin a lived memory\n"
+                "- `/continuous supersede <old> || <new>` — cleanly overwrite an outdated fact\n"
+                "- `/continuous save [tag]` | `snapshots` | `rollback [v]` — SHA-256 checkpoints\n"
+                "- `/continuous window <N>` — set verbatim turns kept before smooth graduation"
+            )
+            return {"ok": sub == "help", "action": "help", "message": help_msg}
+
+    def augment_proxy_turn(
+        self,
+        payload: dict[str, Any],
+        user_text: str,
+        *,
+        scope: str | None = None,
+        api_format: str = "openai",
+    ) -> dict[str, Any]:
+        """Run one continuous proxy turn: smooth graduation of older turns + decay + Adaptive Margin recall.
+
+        Returns ``{"active": bool, "block": str, "recalled_ids": list[str], "graduated": int, "trimmed": int, "turn": int}``.
+        """
+        with self._lock:
+            self._load_state_locked()
+            sc = self._norm_scope(scope)
+            if not self.is_enabled(sc):
+                return {"active": False, "block": "", "recalled_ids": [], "graduated": 0, "trimmed": 0, "turn": 0}
+
+            sess = self._ensure_session_locked()
+            sess.pad.step_time_decay()
+            turn = int(sess.pad.turn_counter.item())
+
+            # 1. Smoothly graduate older user+assistant turn pairs past recent_window_turns (zero compaction cliff!)
+            recent_k = self._effective_window_turns()
+            trim_old = self._effective_trim_graduated()
+            graduated_hashes: list[str] = list(self._state.get("graduated_hashes") or [])
+            grad_set = set(graduated_hashes)
+            graduated_count = 0
+            trimmed_count = 0
+
+            msgs = payload.get("messages")
+            if isinstance(msgs, list) and len(msgs) > 2 * recent_k + 1:
+                # Identify safe plain-text (user, assistant) exchange pairs before the final user message
+                pairs: list[tuple[int, int]] = []
+                i = 0
+                limit = len(msgs) - 1  # never touch the current active user prompt at msgs[-1]
+                while i + 1 < limit:
+                    m_u = msgs[i]
+                    m_a = msgs[i + 1]
+                    if (
+                        isinstance(m_u, dict)
+                        and isinstance(m_a, dict)
+                        and m_u.get("role") == "user"
+                        and m_a.get("role") == "assistant"
+                        and _is_plain_text_msg(m_u)
+                        and _is_plain_text_msg(m_a)
+                    ):
+                        pairs.append((i, i + 1))
+                        i += 2
+                    else:
+                        i += 1
+
+                overflow = len(pairs) - recent_k
+                if overflow > 0:
+                    drop_indices: set[int] = set()
+                    for idx_u, idx_a in pairs[:overflow]:
+                        u_txt = _msg_content_text(msgs[idx_u].get("content"))
+                        a_txt = _msg_content_text(msgs[idx_a].get("content"))
+                        if not u_txt and not a_txt:
+                            continue
+                        ex_text = _format_graduated_turn(u_txt, a_txt, max_chars=sess.cfg.max_graduated_chars)
+                        h = hashlib.sha256(ex_text.encode("utf-8")).hexdigest()[:16]
+                        if h not in grad_set:
+                            sess.remember(
+                                ex_text,
+                                initial_heat=sess.cfg.graduated_turn_heat,
+                                meta={"kind": "graduated_turn", "scope": sc, "turn": turn},
+                                advance_turn=False,
+                            )
+                            grad_set.add(h)
+                            graduated_hashes.append(h)
+                            graduated_count += 1
+                        if trim_old:
+                            drop_indices.add(idx_u)
+                            drop_indices.add(idx_a)
+
+                    if drop_indices:
+                        payload["messages"] = [m for j, m in enumerate(msgs) if j not in drop_indices]
+                        trimmed_count = len(drop_indices)
+                    if graduated_count > 0:
+                        self._state["graduated_hashes"] = graduated_hashes[-512:]
+                        self._save_state_locked()
+
+            # 2. Recall & reheat from M_theta using Adaptive Margin Gating
+            rr = sess.recall(user_text, reheat=True)
+            recalled_ids = [str(a["anchor_id"]) for a in rr.exact_anchors]
+            block = ""
+            if rr.exact_anchors:
+                lines = ["[Continuous Lived Memory]"]
+                for a in rr.exact_anchors:
+                    tag = "pinned" if a.get("pinned") else f"heat={a['heat']:.2f}"
+                    lines.append(f"- ({tag}) {a['text']}")
+                block = "\n".join(lines)
+
+            # 3. Periodic atomic SHA-256 autosave
+            if graduated_count > 0 or (self._autosave_every_turns > 0 and turn % self._autosave_every_turns == 0):
+                self._save_pad_locked(tag=f"auto_t{turn}")
+
+            return {
+                "active": True,
+                "block": block,
+                "recalled_ids": recalled_ids,
+                "graduated": graduated_count,
+                "trimmed": trimmed_count,
+                "turn": turn,
+                "availability": round(rr.availability, 4),
+            }

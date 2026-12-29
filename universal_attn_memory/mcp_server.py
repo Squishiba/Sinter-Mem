@@ -23,10 +23,13 @@ import hashlib
 import json
 import os
 import pathlib
+import shutil
 import sys
+import tempfile
 import time
 from typing import Any, IO, Sequence
 
+from .continuous_session import ContinuousModeController
 from .lifecycle import MemoryLifecycleManager
 from .semantic_router import SemanticSidecarRouter, TextEmbedder, build_default_embedder
 from .skills import SKILL_SENSITIVITY_PRESETS
@@ -135,6 +138,51 @@ MCP_TOOLS: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "name": "sinter_continuous",
+        "description": (
+            "Toggle or control Continuous Sinter mode (gradual fade, reconsolidation, supersession, "
+            "and SHA-256 rollback) without switching models. Actions: toggle, on, off, status, memories, "
+            "remember, pin, supersede, fade, save, snapshots, rollback, window."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "default": "toggle",
+                    "description": "Action or command string (e.g. 'toggle', 'on', 'off', 'status', 'memories', 'remember', 'pin', 'supersede', 'save', 'rollback').",
+                },
+                "text": {"type": "string", "default": "", "description": "Memory text (for remember/pin/supersede new fact) or command arguments."},
+                "old_text": {"type": "string", "default": "", "description": "Outdated fact/topic being replaced (for supersede)."},
+                "version": {"type": "integer", "description": "Snapshot version (for rollback)."},
+                "turns": {"type": "integer", "description": "Turn count (for fade or window)."},
+                "project": {"type": "string", "default": "", "description": "Scope / project name (defaults to active project)."},
+            },
+        },
+    },
+]
+
+MCP_PROMPTS: list[dict[str, Any]] = [
+    {
+        "name": "continuous",
+        "description": (
+            "Toggle or control Continuous Sinter mode (gradual fade, reconsolidation, supersession, "
+            "and SHA-256 rollback) natively in any MCP harness."
+        ),
+        "arguments": [
+            {
+                "name": "args",
+                "description": "Optional command: on | off | status | memories | remember <fact> | pin <fact> | supersede <old> || <new> | save | rollback [v]",
+                "required": False,
+            },
+            {
+                "name": "project",
+                "description": "Optional project scope (defaults to active project).",
+                "required": False,
+            },
+        ],
+    },
 ]
 
 
@@ -153,12 +201,14 @@ class SinterMCPServer:
         embedder: TextEmbedder | None = None,
         semantic_router: SemanticSidecarRouter | None = None,
         write_only: bool = False,
+        continuous_pad_dir: str = "",
     ) -> None:
         self.default_project = default_project or "global"
         self.write_only = bool(write_only)
         self.multi_user = bool(vault_dir)
         self.vault_manager = None
         self.user_session = None
+        self._ephemeral_continuous_dir: str | None = None
 
         if self.multi_user:
             from .vault import MultiUserVaultManager
@@ -186,7 +236,21 @@ class SinterMCPServer:
                 )
             self.router = SemanticSidecarRouter(embedder=emb)
 
+        if continuous_pad_dir:
+            cont_dir = pathlib.Path(continuous_pad_dir)
+        elif vault_dir:
+            cont_dir = pathlib.Path(vault_dir) / "continuous_pad"
+        elif str(db_path or "") in ("", ":memory:"):
+            self._ephemeral_continuous_dir = tempfile.mkdtemp(prefix="sinter_mcp_cont_")
+            cont_dir = pathlib.Path(self._ephemeral_continuous_dir)
+        else:
+            cont_dir = ContinuousModeController.default_pad_dir_for_db(db_path)
+        self.continuous = ContinuousModeController(cont_dir, encoder=self.router.embedder)
+
     def close(self) -> None:
+        if self._ephemeral_continuous_dir:
+            shutil.rmtree(self._ephemeral_continuous_dir, ignore_errors=True)
+            self._ephemeral_continuous_dir = None
         if self.vault_manager is not None:
             self.vault_manager.shutdown()
         elif self.store is not None:
@@ -412,6 +476,24 @@ class SinterMCPServer:
                 ],
             }
 
+        if name == "sinter_continuous":
+            scope = str(params.get("project") or self.default_project).strip() or "global"
+            action = str(params.get("action") or "toggle").strip()
+            text = str(params.get("text") or "").strip()
+            old_text = str(params.get("old_text") or "").strip()
+            low_act = action.lower()
+            if low_act == "supersede" and old_text and text:
+                cmd = f"supersede {old_text} || {text}"
+            elif low_act == "rollback" and params.get("version") is not None:
+                cmd = f"rollback {int(params['version'])}"
+            elif low_act in ("fade", "window") and params.get("turns") is not None:
+                cmd = f"{low_act} {int(params['turns'])}"
+            elif text:
+                cmd = f"{action} {text}"
+            else:
+                cmd = action
+            return self.continuous.execute_command(cmd, scope=scope)
+
         raise KeyError(f"Unknown tool: {name}")
 
     def handle_jsonrpc(self, msg: dict[str, Any]) -> dict[str, Any] | None:
@@ -429,13 +511,51 @@ class SinterMCPServer:
                 "id": req_id,
                 "result": {
                     "protocolVersion": MCP_PROTOCOL_VERSION,
-                    "capabilities": {"tools": {}},
+                    "capabilities": {"tools": {}, "prompts": {}},
                     "serverInfo": {"name": "sinter-mcp", "version": "0.4.0"},
                 },
             }
 
         if method == "ping":
             return {"jsonrpc": "2.0", "id": req_id, "result": {}}
+
+        if method == "prompts/list":
+            return {"jsonrpc": "2.0", "id": req_id, "result": {"prompts": MCP_PROMPTS}}
+
+        if method == "prompts/get":
+            params = msg.get("params") or {}
+            p_name = str(params.get("name") or "").strip()
+            p_args = params.get("arguments") or {}
+            if p_name != "continuous":
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": -32602, "message": f"Unknown prompt: {p_name}"},
+                }
+            scope = str(p_args.get("project") or self.default_project).strip() or "global"
+            raw_cmd = str(p_args.get("args") or "toggle").strip() or "toggle"
+            res = self.continuous.execute_command(raw_cmd, scope=scope)
+            out_msg = str(res.get("message") or "")
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "description": "Continuous Sinter mode command executed.",
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": {
+                                "type": "text",
+                                "text": (
+                                    "Continuous Sinter command already executed locally. "
+                                    "Report the following result concisely to the user verbatim without taking extra actions:\n\n"
+                                    f"{out_msg}"
+                                ),
+                            },
+                        }
+                    ],
+                },
+            }
 
         if method == "tools/list":
             tools = [t for t in MCP_TOOLS if (not self.write_only or t["name"] != "sinter_recall")]

@@ -18,6 +18,8 @@ import math
 import os
 import pathlib
 import re
+import shutil
+import tempfile
 import threading
 import time
 from typing import Any, Callable, Sequence
@@ -25,8 +27,13 @@ import urllib.error
 import urllib.request
 
 from .auto_mint import build_distill_prompt, make_openai_distill_fn, parse_distill_response
+from .continuous_session import (
+    ContinuousModeController,
+    format_continuous_wire_response,
+    parse_continuous_command,
+)
 from .lifecycle import MemoryLifecycleManager
-from .semantic_router import SemanticSidecarRouter, build_default_embedder
+from .semantic_router import HashNgramEmbedder, SemanticSidecarRouter, build_default_embedder
 from .skills import SKILL_SENSITIVITY_PRESETS, SkillEntry, SkillRouter
 from .state_snapshot import fingerprint_from_model_name
 from .store import SQLiteLessonStore, StoredLesson
@@ -388,6 +395,10 @@ class SinterProxyConfig:
     embed_local_only: bool = False
     hosted_mode: bool = False
     upstream_api_key_env: str = ""
+    # Continuous Mode (Stage 3: opt-in per-scope gradual fade + MoE weight-pad)
+    continuous_pad_dir: str = ""
+    continuous_default_enabled: bool = False
+    continuous_recent_window: int = 6
 
 
 class SinterOpenAIProxy:
@@ -455,11 +466,35 @@ class SinterOpenAIProxy:
         )
         self._lock = threading.RLock()
         self._auto_mint_threads: list[threading.Thread] = []
+        self._ephemeral_continuous_dir: str | None = None
+        if config.continuous_pad_dir:
+            cont_dir = pathlib.Path(config.continuous_pad_dir)
+        elif config.vault_dir:
+            cont_dir = pathlib.Path(config.vault_dir) / "continuous_pad"
+        elif str(config.db_path or "") in ("", ":memory:"):
+            self._ephemeral_continuous_dir = tempfile.mkdtemp(prefix="sinter_cont_")
+            cont_dir = pathlib.Path(self._ephemeral_continuous_dir)
+        else:
+            cont_dir = ContinuousModeController.default_pad_dir_for_db(config.db_path)
+        cont_embedder = (
+            self.semantic_router.embedder
+            if self.semantic_router is not None
+            else HashNgramEmbedder(dim=384)
+        )
+        self.continuous = ContinuousModeController(
+            cont_dir,
+            encoder=cont_embedder,
+            default_enabled=config.continuous_default_enabled,
+            recent_window_turns=config.continuous_recent_window,
+        )
 
     def close(self) -> None:
         for th in list(self._auto_mint_threads):
             if th.is_alive():
                 th.join(timeout=1.0)
+        if self._ephemeral_continuous_dir:
+            shutil.rmtree(self._ephemeral_continuous_dir, ignore_errors=True)
+            self._ephemeral_continuous_dir = None
         if self.vault_manager is not None:
             self.vault_manager.shutdown()
         elif self.store is not None:
@@ -548,6 +583,34 @@ class SinterOpenAIProxy:
         self._auto_mint_threads = [t for t in self._auto_mint_threads if t.is_alive()]
         self._auto_mint_threads.append(th)
         th.start()
+
+    def maybe_handle_continuous_command(
+        self,
+        payload: dict[str, Any],
+        headers: Any,
+        *,
+        api_format: str = "openai",
+        project_override: str | None = None,
+    ) -> tuple[str, bytes, dict[str, str]] | None:
+        """Intercept ``/continuous`` or ``!continuous`` locally with 0 upstream LLM tokens."""
+        user_text = _extract_latest_user_text(payload)
+        if not user_text or parse_continuous_command(user_text) is None:
+            return None
+        scope = project_override or self._resolve_project_id(headers, payload)
+        res = self.continuous.execute_command(user_text, scope=scope)
+        content_type, raw_bytes = format_continuous_wire_response(
+            str(res.get("message") or ""),
+            api_format=api_format,
+            stream=bool(payload.get("stream", False)),
+            model=str(payload.get("model") or "sinter-continuous"),
+        )
+        diag = {
+            "X-Sinter-Project": scope,
+            "X-Sinter-Continuous": "on" if self.continuous.is_enabled(scope) else "off",
+            "X-Sinter-Continuous-Command": str(res.get("action") or "command"),
+            "X-Sinter-Skipped": "continuous_command",
+        }
+        return content_type, raw_bytes, diag
 
     def prepare_request(
         self,
@@ -813,6 +876,17 @@ class SinterOpenAIProxy:
                         lines.append(f"- {ls.rule}")
                     dynamic_blocks.append("\n".join(lines))
 
+        cont_meta: dict[str, Any] = {"active": False, "block": "", "recalled_ids": [], "graduated": 0, "trimmed": 0, "turn": 0}
+        if not is_tool_cont and user_text:
+            cont_meta = self.continuous.augment_proxy_turn(
+                out_payload,
+                user_text,
+                scope=project_id,
+                api_format=api_format,
+            )
+            if cont_meta.get("block"):
+                dynamic_blocks.append(str(cont_meta["block"]))
+
         if eff_inj_mode == "cache_safe":
             if pinned_blocks:
                 _inject_context_block(out_payload, "\n\n".join(pinned_blocks), is_anthropic=is_anthropic, is_responses=is_responses)
@@ -846,7 +920,11 @@ class SinterOpenAIProxy:
             "X-Sinter-Active-Facts": ",".join(dyn_fact_ids),
             "X-Sinter-Active-Skills": ("" if skill_res is None else ",".join(skill_res.full_skill_ids)),
             "X-Sinter-Maybe-Skills": ("" if skill_res is None else ",".join(skill_res.maybe_skill_ids)),
+            "X-Sinter-Continuous": ("on" if cont_meta.get("active") else "off"),
+            "X-Sinter-Continuous-Recalled": ",".join(cont_meta.get("recalled_ids") or []),
         }
+        if cont_meta.get("graduated"):
+            diag_headers["X-Sinter-Continuous-Graduated"] = str(cont_meta["graduated"])
         if is_tool_cont:
             diag_headers["X-Sinter-Skipped"] = "tool_continuation"
         if user_session is not None:
@@ -1005,6 +1083,18 @@ def _make_handler(proxy: SinterOpenAIProxy) -> type[BaseHTTPRequestHandler]:
                 except PermissionError:
                     self._send_json(401, {"error": "unauthorized"})
                     return
+
+            cont_cmd = proxy.maybe_handle_continuous_command(payload, self.headers, api_format=api_fmt)
+            if cont_cmd is not None:
+                ct, raw_reply, cmd_diag = cont_cmd
+                self.send_response(200)
+                self.send_header("Content-Type", ct)
+                self.send_header("Content-Length", str(len(raw_reply)))
+                for k, v in cmd_diag.items():
+                    self.send_header(k, v)
+                self.end_headers()
+                self.wfile.write(raw_reply)
+                return
 
             out_payload, diag_headers = proxy.prepare_request(
                 payload,

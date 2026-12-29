@@ -1609,6 +1609,7 @@
       <div class="activity-head">
         <span>Live Gateway Activity</span>
         <div class="activity-controls">
+          <button type="button" class="win98-btn" id="continuousToggleBtn" title="Toggle Continuous Sinter (gradual fade + MoE pad)" style="min-height:24px;padding:1px 8px;font-size:12px;">Continuous: OFF</button>
           <label for="activityNoticeSel">Chat Notice:</label>
           <select id="activityNoticeSel">
             <option value="thinking">Thinking (collapsible)</option>
@@ -3409,6 +3410,37 @@ if ($("activityNoticeSel")) {
       showDbToast("Notice error: " + err.message, true);
     }
   };
+}
+async function refreshContinuousToggle() {
+  const btn = $("continuousToggleBtn");
+  if (!btn) return;
+  try {
+    const res = await apiFetch("/api/continuous/status");
+    if (!res.ok) return;
+    const st = await res.json();
+    const on = !!st.enabled;
+    const n = (st.pad && st.pad.num_anchors) || 0;
+    btn.textContent = on ? ("Continuous: ON (" + n + ")") : "Continuous: OFF";
+    btn.style.fontWeight = on ? "bold" : "normal";
+  } catch (_) {}
+}
+if ($("continuousToggleBtn")) {
+  $("continuousToggleBtn").onclick = async () => {
+    try {
+      const res = await apiFetch("/api/continuous/command", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ command: "toggle" }),
+      });
+      if (!res.ok) throw new Error("failed to toggle continuous mode");
+      const data = await res.json();
+      await refreshContinuousToggle();
+      showDbToast("Continuous Sinter: " + (data.enabled ? "ON" : "OFF"), false);
+    } catch (err) {
+      showDbToast("Continuous toggle error: " + err.message, true);
+    }
+  };
+  refreshContinuousToggle();
 }
 
 (async () => {
