@@ -114,11 +114,20 @@ def _sinter_sdpa_prepend(
 ) -> torch.Tensor:
     b, h_q, l_q, d_k = q.shape
     l_kv = int(k.shape[2])
-    r_mem = int(k_mem.shape[0])
-    # Convert [R, H_kv, D] -> [B, H_kv, R, D], then match k/v's head count
-    # (HF sdpa_attention_forward often calls repeat_kv before F.sdpa, so k.shape[1] == H_q!)
-    km = k_mem.to(dtype=k.dtype, device=k.device).permute(1, 0, 2).unsqueeze(0).expand(b, -1, -1, -1)
-    vm = v_mem.to(dtype=v.dtype, device=v.device).permute(1, 0, 2).unsqueeze(0).expand(b, -1, -1, -1)
+    if k_mem.ndim == 4:
+        # Batched per-example memories: [B, R, H_kv, D] -> [B, H_kv, R, D]
+        r_mem = int(k_mem.shape[1])
+        km = k_mem.to(dtype=k.dtype, device=k.device).permute(0, 2, 1, 3)
+        vm = v_mem.to(dtype=v.dtype, device=v.device).permute(0, 2, 1, 3)
+        if int(km.shape[0]) == 1 and b > 1:
+            km = km.expand(b, -1, -1, -1)
+            vm = vm.expand(b, -1, -1, -1)
+    else:
+        r_mem = int(k_mem.shape[0])
+        # Convert [R, H_kv, D] -> [B, H_kv, R, D], then match k/v's head count
+        # (HF sdpa_attention_forward often calls repeat_kv before F.sdpa, so k.shape[1] == H_q!)
+        km = k_mem.to(dtype=k.dtype, device=k.device).permute(1, 0, 2).unsqueeze(0).expand(b, -1, -1, -1)
+        vm = v_mem.to(dtype=v.dtype, device=v.device).permute(1, 0, 2).unsqueeze(0).expand(b, -1, -1, -1)
     km = _expand_kv_heads(km, int(k.shape[1]))
     vm = _expand_kv_heads(vm, int(v.shape[1]))
     k_cat = torch.cat((km, k), dim=2)

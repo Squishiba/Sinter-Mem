@@ -156,6 +156,10 @@ Export any memory bundle with `engine.export_sinter_bin("model.sinter.bin")` and
    * **Model-scoped memories:** Mark any memory as **All Models** (default) or **This Model Only** (for model-specific quirks) — Sinter automatically isolates model-specific rules whenever you swap models.
    * **Multi-user encrypted vaults (optional):** Sharing one GPU server? Flip on `--vault-dir ./vaults` to give each person their own physically isolated `AES-256-GCM` + `scrypt` encrypted SQLite vault and encrypted snapshot cache unlocked via their personal Bearer API key (`0` plaintext bytes on disk, automatic idle key zeroization, plus optional read-only shared team rules).
 
+5. **Experimental: Continuous Mode & Composable Persona Cores (off by default):**
+   * **Gradual fading instead of abrupt compaction cliffs:** Toggle on per session/project via `!continuous on` (or `/continuous on`, MCP `/sinter:continuous` prompt, `sinter_continuous` tool, or the Win98 UI toggle) without changing models. Completed turns (including multi-step tool-call turns as atomic units) graduate smoothly into a compact, portable multi-timescale weight-pad (`PersistentMoEWeightPad`, ~25 KiB/bank, ring-buffered SHA-256 snapshots with instant rollback) and trim in cache-friendly stride batches (`recent_window=12, stride=6`) so upstream KV prefix caches stay hot.
+   * **Composable Persona Cores:** Create, stack, weight, fork, or blend multiple named cores (`!continuous core new`, `core use coding:1.0 + homelab:0.7`, `core load/unload`, `core clone`, `core mix a + b -> c`, `@core` targeted writes). Works across local PyTorch/HF (`UnifiedStateSnapshotEngine` hot-swap in ~2–3s) as well as any OpenAI/Anthropic backend behind `sinter serve`.
+
 ---
 
 ## Verified Across 5 Model Families
@@ -178,7 +182,7 @@ Tested on live hardware across both **Zero-Gradient Unified State-Snapshot** (`0
 ## Running Tests & Examples
 
 ```bash
-# Run all 17 CPU + C99 test suites (no GPU required)
+# Run all 23 CPU + C99 test suites (no GPU required)
 for t in tests/test_*.py; do
   CUDA_VISIBLE_DEVICES="" HIP_VISIBLE_DEVICES="" ROCR_VISIBLE_DEVICES="" OMP_NUM_THREADS=1 python3 "$t" || exit 1
 done

@@ -507,7 +507,7 @@ def test_mcp_stdio_and_encrypted_vault() -> None:
             assert resps[1]["result"]["serverInfo"]["name"] == "sinter-mcp"
             assert resps[2]["result"] == {}
             tool_names = {t["name"] for t in resps[3]["result"]["tools"]}
-            assert tool_names == {"sinter_recall", "sinter_remember", "sinter_tune", "sinter_forget", "sinter_list"}
+            assert tool_names == {"sinter_recall", "sinter_remember", "sinter_tune", "sinter_forget", "sinter_list", "sinter_continuous"}
 
             r_rem = json.loads(resps[4]["result"]["content"][0]["text"])
             assert r_rem["ok"] is True and r_rem["lesson_id"] == "FACT-KEY"
@@ -660,7 +660,7 @@ def test_responses_api_title_skip_write_only_mcp_and_setup_consent() -> None:
             tools = mcp_wo.handle_jsonrpc({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})["result"]["tools"]
             names = {t["name"] for t in tools}
             assert "sinter_recall" not in names
-            assert names == {"sinter_remember", "sinter_tune", "sinter_forget", "sinter_list"}
+            assert names == {"sinter_remember", "sinter_tune", "sinter_forget", "sinter_list", "sinter_continuous"}
         finally:
             mcp_wo.close()
 
