@@ -23,7 +23,7 @@ Most LLM memory tools force an awkward trade-off: either keep stuffing more text
 
 ## Getting Started
 
-> **Want step-by-step real-world walkthroughs?** Read the [**User Guide**](docs/user_guide.md) for copy-paste recipes covering Ollama / vLLM / `llama-server` + Open WebUI, writing your first `SKILL.md`, separating projects & models, running `sinter-verify`, and Python integration.
+> **Want step-by-step walkthroughs or hard benchmark numbers?** See the [**User Guide**](docs/user_guide.md) and [**Benchmarks (`CounterFact`, `zsRE`, `LoCoMo`, 5-Arch Silicon & Scaling)**](docs/benchmarks.md).
 
 ### 1. Install
 
@@ -203,6 +203,7 @@ gcc -O2 -Wall -Wextra -Werror -std=c99 -Ic examples/03_c99_llamacpp_bridge.c -lm
 
 Want the exact attention-merge math, layer-depth sweep charts, 10,000-memory scaling benchmarks, and full module reference?
 
+* [**Benchmarks & Empirical Results (`CounterFact`, `zsRE`, `LoCoMo`, 5-Arch Silicon, Scaling & C99)**](docs/benchmarks.md) — full measured numbers, honest caveats, and reproducible [`benchmarks/run_public_benchmarks.py`](benchmarks/run_public_benchmarks.py).
 * [**User Guide & Real-World Walkthroughs**](docs/user_guide.md) — plain-English step-by-step recipes (`sinter-ui` + `sinter-proxy`, `SKILL.md` template, projects/models, `sinter-verify`, Python warmup).
 * [**Technical Overview & Benchmarks**](SINTER_OVERVIEW.md) — full architecture, exact equations, and multi-model study.
 * [**`llama.cpp` Integration Guide**](docs/llamacpp_integration.md) — step-by-step C99/C++ wiring with `c/sinter_ggml.h`.

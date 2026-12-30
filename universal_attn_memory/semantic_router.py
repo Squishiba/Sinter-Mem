@@ -599,7 +599,7 @@ class SemanticSidecarRouter:
 
         scores: dict[str, SemanticRouteScore] = {}
         pinned_hits: list[StoredLesson] = []
-        dynamic_hits: list[tuple[float, StoredLesson]] = []
+        dynamic_hits: list[tuple[float, float, float, StoredLesson]] = []
 
         for ls, entry in zip(candidates, entries):
             is_always_on = bool((ls.metadata or {}).get("always_on", False))
@@ -624,12 +624,14 @@ class SemanticSidecarRouter:
             sc = self._score_entry(q_vec, q_low, q_toks, q_idents, entry, tau)
             scores[ls.lesson_id] = sc
             if sc.fired:
-                dynamic_hits.append((sc.score, ls))
+                # Rank by unclamped (semantic_pos + lexical_boost) so high-scoring hits never tie at clamp 1.0!
+                unclamped_rank = float(sc.semantic_pos) + float(sc.lexical_boost)
+                dynamic_hits.append((sc.score, unclamped_rank, sc.semantic_pos, ls))
 
-        dynamic_hits.sort(key=lambda pair: (-pair[0], pair[1].lesson_id))
+        dynamic_hits.sort(key=lambda item: (-item[1], -item[0], -item[2], item[3].lesson_id))
         cap = self.max_active_lessons if max_active is None else max(1, int(max_active))
         pinned_hits.sort(key=lambda ls: ls.lesson_id)
-        matched = pinned_hits + [ls for _, ls in dynamic_hits[:cap]]
+        matched = pinned_hits + [item[3] for item in dynamic_hits[:cap]]
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         return SemanticRouteResult(
             matched=matched,
