@@ -1069,6 +1069,12 @@ class ContinuousModeController:
         trim_stride: int = 6,
         trim_graduated_messages: bool = True,
         autosave_every_turns: int = 5,
+        max_auto_snapshots: int = 4,
+        max_total_snapshots: int = 12,
+        pad_num_slots: int = 1,
+        pad_bank_hidden_dim: int = 32,
+        pad_max_banks: int = 32,
+        pad_spawn_cos_threshold: float = 0.45,
     ) -> None:
         self.pad_dir = Path(pad_dir)
         self.pad_dir.mkdir(parents=True, exist_ok=True)
@@ -1079,6 +1085,12 @@ class ContinuousModeController:
         self._trim_stride = max(1, int(trim_stride))
         self._trim_graduated_messages = bool(trim_graduated_messages)
         self._autosave_every_turns = max(0, int(autosave_every_turns))
+        self._max_auto_snapshots = max(1, int(max_auto_snapshots))
+        self._max_total_snapshots = max(self._max_auto_snapshots, int(max_total_snapshots))
+        self._pad_num_slots = max(1, int(pad_num_slots))
+        self._pad_bank_hidden_dim = max(8, int(pad_bank_hidden_dim))
+        self._pad_max_banks = max(4, int(pad_max_banks))
+        self._pad_spawn_cos_threshold = float(pad_spawn_cos_threshold)
 
         self._lock = threading.RLock()
         self._state_mtime: float = -1.0
@@ -1266,9 +1278,23 @@ class ContinuousModeController:
         v = self._state.get("trim_graduated_messages")
         return bool(v) if v is not None else self._trim_graduated_messages
 
+    def _compact_pad_config(self) -> PadConfig:
+        """Compact ~25 KB/bank PadConfig for Stage 3 gateway/continuous mode (capped <= ~2 MB total)."""
+        enc_dim = int(EmbedderPadAdapter(self.encoder).dim)
+        return PadConfig(
+            num_slots=self._pad_num_slots,
+            canonical_dim=enc_dim,
+            max_banks=self._pad_max_banks,
+            bank_hidden_dim=self._pad_bank_hidden_dim,
+            slow_hidden_dim=self._pad_bank_hidden_dim,
+            spawn_cos_threshold=self._pad_spawn_cos_threshold,
+        )
+
     def _migrate_pad_dimension_locked(self, old_sess: ContinuousSinterSession, core_dir: Path) -> ContinuousSinterSession:
-        """Losslessly re-index active anchors into a fresh pad when embedder dimension changes."""
+        """Losslessly re-index active anchors into a compact/new-dim pad & prune bloated legacy snapshots."""
         old_dim = int(old_sess.pad.cfg.canonical_dim)
+        old_slots = int(old_sess.pad.cfg.num_slots)
+        old_hidden = int(old_sess.pad.cfg.bank_hidden_dim)
         old_turn = int(old_sess.pad.turn_counter.item())
         old_anchors = [old_sess.pad._normalize_anchor_fields(dict(a)) for a in old_sess.pad.exact_anchors]
         old_window = list(old_sess.recent_turns)
@@ -1280,6 +1306,7 @@ class ContinuousModeController:
         new_sess = ContinuousSinterSession(
             encoder=self.encoder,
             pad_dir=core_dir,
+            pad_config=self._compact_pad_config(),
             session_config=sess_cfg,
             device="cpu",
         )
@@ -1313,10 +1340,27 @@ class ContinuousModeController:
                     na["superseded_history"] = list(anc.get("superseded_history") or [])
                     break
 
-        new_sess.save_checkpoint(
-            tag=f"migrated_dim_{old_dim}_to_{new_sess.encoder.dim}",
-            metrics={"migrated_from_dim": old_dim, "migrated_to_dim": new_sess.encoder.dim, "anchors": len(old_anchors)},
+        tag = (
+            f"migrated_dim_{old_dim}_to_{new_sess.encoder.dim}"
+            if old_dim != new_sess.encoder.dim
+            else f"compacted_s{old_slots}h{old_hidden}_to_s{self._pad_num_slots}h{self._pad_bank_hidden_dim}"
         )
+        new_rec = new_sess.save_checkpoint(
+            tag=tag,
+            metrics={
+                "migrated_from_dim": old_dim,
+                "migrated_to_dim": new_sess.encoder.dim,
+                "old_slots": old_slots,
+                "new_slots": self._pad_num_slots,
+                "anchors": len(old_anchors),
+            },
+        )
+        if new_sess.store is not None:
+            new_sess.store.prune_snapshots(
+                keep_auto=self._max_auto_snapshots,
+                keep_total=self._max_total_snapshots,
+                drop_auto_before_version=new_rec.version,
+            )
         return new_sess
 
     def _ensure_session_locked(self, core_name: str = "default") -> ContinuousSinterSession:
@@ -1331,14 +1375,20 @@ class ContinuousModeController:
                 recent_window_turns=self._effective_window_turns(),
                 autosave_every_turns=self._autosave_every_turns,
             )
+            pad_cfg = self._compact_pad_config()
             loaded = ContinuousSinterSession.open(
                 cdir,
                 encoder=self.encoder,
+                pad_config=pad_cfg,
                 session_config=sess_cfg,
                 device="cpu",
             )
-            target_dim = int(EmbedderPadAdapter(self.encoder).dim)
-            if int(loaded.pad.cfg.canonical_dim) != target_dim:
+            needs_migration = (
+                int(loaded.pad.cfg.canonical_dim) != int(pad_cfg.canonical_dim)
+                or int(loaded.pad.cfg.num_slots) > int(pad_cfg.num_slots)
+                or int(loaded.pad.cfg.bank_hidden_dim) > int(pad_cfg.bank_hidden_dim)
+            )
+            if needs_migration:
                 loaded = self._migrate_pad_dimension_locked(loaded, cdir)
             self._sessions[slug] = loaded
             self._core_manifest_mtimes[slug] = manifest.stat().st_mtime if manifest.exists() else -1.0
@@ -1350,6 +1400,11 @@ class ContinuousModeController:
         if sess is None:
             sess = self._ensure_session_locked(slug)
         rec = sess.save_checkpoint(tag=tag)
+        if sess.store is not None:
+            sess.store.prune_snapshots(
+                keep_auto=self._max_auto_snapshots,
+                keep_total=self._max_total_snapshots,
+            )
         manifest = self._core_dir(slug) / "manifest.json"
         if manifest.exists():
             self._core_manifest_mtimes[slug] = manifest.stat().st_mtime
@@ -1469,6 +1524,7 @@ class ContinuousModeController:
                 "total_mounted_banks": total_banks,
                 "snapshot_count": len(snaps),
                 "latest_snapshot": (snaps[-1].snapshot_id if snaps else None),
+                "disk_mb": round((sess.store.total_disk_bytes() if sess.store is not None else 0) / (1024 * 1024), 2),
             }
 
     def _split_target_core_prefix(self, arg: str, default_core: str) -> tuple[str, str]:
@@ -1721,6 +1777,7 @@ class ContinuousModeController:
             dst_sess = ContinuousSinterSession(
                 encoder=self.encoder,
                 pad_dir=dst_dir,
+                pad_config=self._compact_pad_config(),
                 session_config=ContinuousSessionConfig(
                     recent_window_turns=self._effective_window_turns(),
                     autosave_every_turns=self._autosave_every_turns,
@@ -2036,6 +2093,28 @@ class ContinuousModeController:
                 )
                 return {"ok": True, "action": "rollback", "core": tcore, "snapshot": rec.to_dict(), "message": msg}
 
+            if sub in ("prune", "compact"):
+                try:
+                    tcore, _ = self._split_target_core_prefix(arg, primary)
+                except ValueError as exc:
+                    return {"ok": False, "action": "prune", "message": str(exc)}
+                tsess = self._ensure_session_locked(tcore)
+                pr = (
+                    tsess.store.prune_snapshots(
+                        keep_auto=self._max_auto_snapshots,
+                        keep_total=self._max_total_snapshots,
+                    )
+                    if tsess.store is not None
+                    else {"removed": 0, "freed_bytes": 0, "remaining": 0}
+                )
+                disk_mb = round((tsess.store.total_disk_bytes() if tsess.store is not None else 0) / (1024 * 1024), 2)
+                freed_mb = round(pr["freed_bytes"] / (1024 * 1024), 2)
+                msg = (
+                    f"Pruned `{tcore}`: removed {pr['removed']} old snapshot(s), freed {freed_mb:.2f} MB "
+                    f"({pr['remaining']} kept, total on disk: {disk_mb:.2f} MB)."
+                )
+                return {"ok": True, "action": "prune", "core": tcore, "pruned": pr, "disk_mb": disk_mb, "message": msg}
+
             if sub == "window":
                 try:
                     w = int(arg)
@@ -2291,7 +2370,7 @@ class ContinuousModeController:
                 block_parts.append("[Continuous Lived Memory]\n" + "\n".join(mem_lines))
             block = "\n\n".join(block_parts)
 
-            # 3. Periodic atomic SHA-256 autosave on primary (and any reheated cores)
+            # 3. Periodic atomic SHA-256 autosave on primary (ring-buffered to max_auto_snapshots!)
             if graduated_count > 0 or (self._autosave_every_turns > 0 and turn % self._autosave_every_turns == 0):
                 self._save_pad_locked(tag=f"auto_t{turn}", core_name=primary)
                 for rcn in reheated_cores:

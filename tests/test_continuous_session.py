@@ -801,6 +801,54 @@ def test_tool_continuation_rounds_keep_identical_trimmed_prefix() -> None:
     print("[PASS] test_tool_continuation_rounds_keep_identical_trimmed_prefix")
 
 
+def test_compact_disk_footprint_pruning_and_legacy_migration() -> None:
+    """Verify 50 memories at 384D stay tiny (~1-4 MB total, ring-buffered) & legacy 16-slot pads auto-compact."""
+    with tempfile.TemporaryDirectory() as tmp:
+        emb = HashNgramEmbedder(dim=384)
+
+        # 1. Fresh compact ContinuousModeController with 50 distinct memories & 50 autosaves
+        pad_dir = pathlib.Path(tmp) / "compact_pad"
+        ctrl = ContinuousModeController(pad_dir, encoder=emb, default_enabled=True)
+        for i in range(50):
+            ctrl.execute_command(f"remember Episode {i}: village_{i} harvested {100 + i} timber near river_{i}.")
+
+        st = ctrl.status_dict()
+        snaps = ctrl.execute_command("snapshots")["snapshots"]
+        assert len(snaps) <= 4, f"Ring buffer must cap auto snapshots to <=4, got {len(snaps)}"
+        latest_pt = pad_dir / snaps[-1]["filename"]
+        single_mb = latest_pt.stat().st_size / (1024 * 1024)
+        total_mb = st["disk_mb"]
+        assert single_mb < 2.0, f"Single 384D 50-mem snapshot should be <2 MB (was 279 MB!), got {single_mb:.2f} MB"
+        assert total_mb < 8.0, f"Total pad dir after 50 writes should be <8 MB (was 4 GB!), got {total_mb:.2f} MB"
+
+        # 2. Legacy bloated 16-slot / H=256 pad with 5 old autosaves auto-compacts losslessly on open!
+        legacy_dir = pathlib.Path(tmp) / "legacy_bloated"
+        leg_sess = ContinuousSinterSession(
+            encoder=emb,
+            pad_dir=legacy_dir,
+            pad_config=PadConfig(num_slots=16, canonical_dim=384, bank_hidden_dim=256, max_banks=64, spawn_cos_threshold=0.68),
+        )
+        for i in range(5):
+            leg_sess.remember(f"Legacy world fact {i}: citadel_{i} holds {50 + i} ore.")
+            leg_sess.save_checkpoint(tag=f"auto_t{i + 1}")
+        before_bytes = leg_sess.store.total_disk_bytes()
+        assert before_bytes > 40 * 1024 * 1024, f"Expected bloated legacy pad >40 MB, got {before_bytes / 1e6:.1f} MB"
+
+        # Opening via ContinuousModeController triggers automatic lossless compaction + legacy auto-snapshot pruning!
+        ctrl_mig = ContinuousModeController(legacy_dir, encoder=emb)
+        st_mig = ctrl_mig.status_dict()
+        after_bytes = ctrl_mig._ensure_session_locked("default").store.total_disk_bytes()
+        mems_mig = ctrl_mig.execute_command("memories")["memories"]
+        assert len(mems_mig) == 5 and all("citadel_" in m["text"] for m in mems_mig)
+        assert after_bytes < before_bytes / 20.0, (
+            f"Expected >20x disk reduction on compaction, before={before_bytes / 1e6:.1f} MB after={after_bytes / 1e6:.2f} MB"
+        )
+        print(
+            f"[PASS] test_compact_disk_footprint_pruning_and_legacy_migration "
+            f"(50-mem snap={single_mb:.2f}MB, dir={total_mb:.2f}MB; legacy {before_bytes/1e6:.1f}MB -> {after_bytes/1e6:.2f}MB)"
+        )
+
+
 if __name__ == "__main__":
     test_continuous_fade_reheat_core_and_supersession()
     test_adaptive_margin_prevents_entity_bleed()
@@ -810,4 +858,5 @@ if __name__ == "__main__":
     test_stride_cache_friendly_trim_tool_safety_and_dim_migration()
     test_persona_cores_stacking_mixing_cloning_and_isolation()
     test_tool_continuation_rounds_keep_identical_trimmed_prefix()
+    test_compact_disk_footprint_pruning_and_legacy_migration()
     print("\nALL_CONTINUOUS_SESSION_CPU_TESTS_PASSED")

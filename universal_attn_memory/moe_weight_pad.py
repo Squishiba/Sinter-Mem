@@ -104,12 +104,6 @@ class NeuralMemoryBank(nn.Module):
         nn.init.zeros_(self.fc2.weight)
         nn.init.zeros_(self.fc2.bias)
 
-        # Momentum buffers (kept as non-parameter buffers so state_dict persists them!)
-        self.register_buffer("m_w1", torch.zeros_like(self.fc1.weight))
-        self.register_buffer("m_b1", torch.zeros_like(self.fc1.bias))
-        self.register_buffer("m_w2", torch.zeros_like(self.fc2.weight))
-        self.register_buffer("m_b2", torch.zeros_like(self.fc2.bias))
-
         # Spherical routing centroid + lifecycle telemetry
         self.register_buffer("centroid", torch.zeros(self.canonical_dim))
         self.register_buffer("heat", torch.tensor(1.0, dtype=torch.float32))
@@ -667,12 +661,24 @@ class PersistentMoEWeightPad(nn.Module):
         tag: str = "pad",
         metrics: dict[str, Any] | None = None,
     ) -> Any:
+        # Store floating-point tensors in compact float16 on disk (2x smaller, <1e-4 cos drift)
+        compact_sd: dict[str, torch.Tensor] = {}
+        for k, v in self.state_dict().items():
+            t = v.detach().cpu()
+            compact_sd[k] = t.half() if t.is_floating_point() and t.numel() > 1 else t
+        compact_anchors: list[dict[str, Any]] = []
+        for anc in self.exact_anchors:
+            a_copy = dict(anc)
+            kv = a_copy.get("key_vec")
+            if isinstance(kv, torch.Tensor) and kv.is_floating_point():
+                a_copy["key_vec"] = kv.detach().cpu().half()
+            compact_anchors.append(a_copy)
         payload = {
             "config": self.cfg.to_dict(),
             "spec": self.spec.to_dict(),
             "num_banks": len(self.banks),
-            "state_dict": {k: v.cpu() for k, v in self.state_dict().items()},
-            "exact_anchors": self.exact_anchors,
+            "state_dict": compact_sd,
+            "exact_anchors": compact_anchors,
         }
         return store.save_snapshot(payload, tag=tag, metrics=metrics)
 
@@ -691,7 +697,20 @@ class PersistentMoEWeightPad(nn.Module):
         pad = cls(config=cfg, canonical_spec=spec)
         for _ in range(int(payload["num_banks"])):
             pad._spawn_bank(torch.device("cpu"))
-        pad.load_state_dict(payload["state_dict"])
-        pad.exact_anchors = [pad._normalize_anchor_fields(dict(a)) for a in payload.get("exact_anchors", [])]
+        restored_sd: dict[str, torch.Tensor] = {}
+        for k, v in payload["state_dict"].items():
+            # Skip legacy unused momentum buffers if loading pre-compaction checkpoints
+            if k.endswith((".m_w1", ".m_b1", ".m_w2", ".m_b2")):
+                continue
+            restored_sd[k] = v.float() if isinstance(v, torch.Tensor) and v.is_floating_point() else v
+        pad.load_state_dict(restored_sd, strict=False)
+        restored_anchors: list[dict[str, Any]] = []
+        for a in payload.get("exact_anchors", []):
+            a_copy = pad._normalize_anchor_fields(dict(a))
+            kv = a_copy.get("key_vec")
+            if isinstance(kv, torch.Tensor) and kv.is_floating_point():
+                a_copy["key_vec"] = kv.float()
+            restored_anchors.append(a_copy)
+        pad.exact_anchors = restored_anchors
         pad.to(device)
         return rec, pad

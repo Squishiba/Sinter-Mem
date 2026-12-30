@@ -678,6 +678,9 @@ class SnapshotRecord:
     parent_version: int | None
     metrics: dict[str, Any]
 
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
 
 class VersionedPadCheckpointStore:
     """Atomic, SHA-256 checksummed versioned snapshot store with rollback.
@@ -788,3 +791,98 @@ class VersionedPadCheckpointStore:
         manifest["active_version"] = rec.version
         self._write_manifest(manifest)
         return rec
+
+    def prune_snapshots(
+        self,
+        *,
+        keep_auto: int = 4,
+        keep_total: int = 12,
+        drop_auto_before_version: int | None = None,
+        auto_tag_prefixes: tuple[str, ...] = (
+            "auto_",
+            "reheat_",
+            "remember",
+            "pin",
+            "supersede",
+            "fade_",
+            "continuous",
+        ),
+    ) -> dict[str, int]:
+        """Ring-buffer prune older snapshots (and matching window sidecars) while NEVER deleting ``active_version``.
+
+        Preserves the latest ``keep_auto`` rolling auto-snapshots and manual/tagged
+        checkpoints up to ``keep_total`` total snapshots on disk.
+        """
+        manifest = self._read_manifest()
+        snaps: list[dict[str, Any]] = list(manifest.get("snapshots", []))
+        if not snaps:
+            return {"removed": 0, "freed_bytes": 0, "remaining": 0}
+
+        active_ver = manifest.get("active_version")
+        snaps.sort(key=lambda s: int(s["version"]))
+
+        def _is_auto(rec_d: dict[str, Any]) -> bool:
+            tag = str(rec_d.get("tag") or "")
+            return any(tag.startswith(p) for p in auto_tag_prefixes)
+
+        auto_snaps = [
+            s
+            for s in snaps
+            if _is_auto(s)
+            and (drop_auto_before_version is None or int(s["version"]) >= int(drop_auto_before_version))
+        ]
+        manual_snaps = [s for s in snaps if not _is_auto(s)]
+
+        keep_versions: set[int] = set()
+        if active_ver is not None:
+            keep_versions.add(int(active_ver))
+        for s in auto_snaps[-max(1, int(keep_auto)) :]:
+            keep_versions.add(int(s["version"]))
+        for s in manual_snaps:
+            keep_versions.add(int(s["version"]))
+
+        # Enforce hard upper bound keep_total (newest first, always preserving active_version)
+        max_tot = max(1, int(keep_total))
+        if len(keep_versions) > max_tot:
+            ordered_keep = sorted(keep_versions)
+            while len(ordered_keep) > max_tot:
+                victim = next((v for v in ordered_keep if v != active_ver), None)
+                if victim is None:
+                    break
+                ordered_keep.remove(victim)
+            keep_versions = set(ordered_keep)
+
+        kept: list[dict[str, Any]] = []
+        removed = 0
+        freed_bytes = 0
+        for s in snaps:
+            ver = int(s["version"])
+            if ver in keep_versions:
+                kept.append(s)
+                continue
+            removed += 1
+            for cand in (
+                self.root / str(s.get("filename") or ""),
+                self.root / f"session_window_v{ver:04d}.json",
+            ):
+                try:
+                    if cand.is_file():
+                        freed_bytes += cand.stat().st_size
+                        cand.unlink()
+                except OSError:
+                    pass
+
+        if removed > 0:
+            manifest["snapshots"] = kept
+            self._write_manifest(manifest)
+        return {"removed": removed, "freed_bytes": freed_bytes, "remaining": len(kept)}
+
+    def total_disk_bytes(self) -> int:
+        total = 0
+        try:
+            for p in self.root.iterdir():
+                if p.is_file():
+                    total += p.stat().st_size
+        except OSError:
+            pass
+        return total
