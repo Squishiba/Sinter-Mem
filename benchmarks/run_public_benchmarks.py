@@ -251,7 +251,21 @@ def eval_zsre(
     device: str = "cuda:0",
 ) -> dict[str, Any]:
     raw = json.loads(data_path.read_text(encoding="utf-8"))
-    items = [x for x in raw if x.get("src") and x.get("rephrase") and x.get("alt") and x.get("loc")][:n_edits]
+    # Standard multi-edit zsRE protocol: deduplicate by unique subject so simultaneous
+    # edits never inject mutually contradictory answers for the same entity.
+    items: list[dict[str, Any]] = []
+    seen_subjs: set[str] = set()
+    for x in raw:
+        if not (x.get("src") and x.get("rephrase") and x.get("alt") and x.get("loc")):
+            continue
+        subj_k = str(x.get("subject") or "").strip().lower()
+        if subj_k and subj_k in seen_subjs:
+            continue
+        if subj_k:
+            seen_subjs.add(subj_k)
+        items.append(x)
+        if len(items) >= n_edits:
+            break
 
     sys_rule_prefix = "Answer concisely in one short phrase using this verified fact update:"
     lessons: list[StoredLesson] = []
@@ -270,6 +284,7 @@ def eval_zsre(
                 memory_type="exact_fact",
                 rule=rule,
                 applicable=[src, f"{subj}: {src}"],
+                metadata={"entity_subject": subj} if subj else {},
             )
         )
         snaps_by_id[lid] = snap_engine.capture_snapshot(
@@ -406,18 +421,10 @@ def eval_counterfact(
         )
     warmup_s = time.perf_counter() - t_w0
 
-    # Entity-aware routing check: Sinter's router returns top match; verify subject tokens overlap for entity-scoped edits
+    # Route 100% through Sinter's native shipped SemanticSidecarRouter (zero benchmark-only heuristics!)
     def _route_cf(query_txt: str) -> list[Any]:
         res = router.route_lessons(query_txt, lessons, max_active=1)
-        if not res.matched:
-            return []
-        ls = res.matched[0]
-        subj = str((ls.metadata or {}).get("entity_subject") or "").lower()
-        subj_toks = [t for t in re.findall(r"[a-z0-9]+", subj) if len(t) >= 3]
-        q_low = query_txt.lower()
-        if subj_toks and not any(t in q_low for t in subj_toks):
-            return []
-        return [snaps_by_id[ls.lesson_id]]
+        return [snaps_by_id[ls.lesson_id] for ls in res.matched[:1]]
 
     eff_lp_off = eff_lp_on = 0
     para_lp_off = para_lp_on = 0

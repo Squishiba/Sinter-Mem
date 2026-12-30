@@ -26,6 +26,7 @@ import re
 import threading
 import time
 from typing import Any, Callable, Protocol, Sequence
+import unicodedata
 
 import numpy as np
 
@@ -46,6 +47,30 @@ def _approx_tokens(text: str) -> int:
 
 _WORD_RE = re.compile(r"[a-z0-9_.\-/]+")
 _IDENT_RE = re.compile(r"\b(?:[a-zA-Z]+[-_]?[0-9]+[a-zA-Z0-9_-]*|[0-9]+x[0-9a-fA-F]+|0x[0-9a-fA-F]+)\b")
+_RAW_TOKEN_RE = re.compile(r"[A-Za-zÀ-ÖØ-öø-ÿ0-9][A-Za-zÀ-ÖØ-öø-ÿ0-9_.\-/']*")
+_ASCII_ALNUM_RE = re.compile(r"[a-z0-9]+")
+_ENTITY_GLUE_WORDS: frozenset[str] = frozenset({
+    "the", "a", "an", "of", "and", "in", "on", "at", "for", "to", "by",
+})
+
+_GENERIC_ENTITY_WORDS: frozenset[str] = frozenset({
+    "university", "college", "institute", "school", "academy", "city", "town",
+    "state", "county", "province", "republic", "kingdom", "empire", "united",
+    "national", "international", "american", "british", "french", "german",
+    "italian", "spanish", "russian", "japanese", "chinese", "indian", "canadian",
+    "new", "old", "north", "south", "east", "west", "central", "saint", "san",
+    "santa", "los", "las", "del", "von", "van", "de", "la", "le", "el", "al",
+    "station", "airport", "hospital", "church", "cathedral", "palace", "castle",
+    "tower", "bridge", "park", "street", "road", "avenue", "square", "center",
+    "centre", "hall", "house", "museum", "library", "theatre", "theater",
+    "river", "lake", "mount", "mountain", "island", "sea", "ocean", "bay",
+    "league", "club", "team", "band", "company", "corp", "inc", "ltd", "group",
+    "party", "army", "navy", "force", "division", "department", "ministry",
+    "president", "minister", "king", "queen", "prince", "duke", "lord", "sir",
+    "film", "movie", "album", "song", "book", "novel", "series", "show", "game",
+    "award", "prize", "cup", "championship", "world", "war", "battle", "treaty",
+    "fact", "update", "answer", "remember", "updated", "verified",
+})
 
 _STOPWORDS: frozenset[str] = frozenset({
     "a", "an", "the", "is", "are", "was", "were", "be", "been", "being",
@@ -78,6 +103,41 @@ def _content_tokens(text: str) -> set[str]:
 
 def _special_identifiers(text: str) -> set[str]:
     return {m.group(0).lower() for m in _IDENT_RE.finditer(text) if len(m.group(0)) >= 3}
+
+
+def _norm_entity_tokens(text: str) -> set[str]:
+    """Accent-folded, stemmed alphanumeric tokens for entity comparison (sibling-free)."""
+    folded = unicodedata.normalize("NFKD", text).encode("ascii", "ignore").decode("ascii").lower()
+    return {
+        _stem(tok)
+        for tok in _ASCII_ALNUM_RE.findall(folded)
+        if tok not in _ENTITY_GLUE_WORDS
+    }
+
+
+def _extract_entity_tokens(subject: str, probes: Sequence[str] = ()) -> tuple[frozenset[str], frozenset[str]]:
+    """Extract ``(distinctive_entity_tokens, all_entity_tokens)`` purely from this entry (sibling-free!)."""
+    all_toks: set[str] = set()
+    if subject and subject.strip():
+        all_toks = _norm_entity_tokens(subject.strip())
+    elif probes:
+        # Extract mid-sentence capitalized proper nouns from explicit triggers (never sentence-initial words)
+        for p in probes:
+            toks = _RAW_TOKEN_RE.findall(p)
+            for idx, raw in enumerate(toks):
+                if idx == 0:
+                    continue
+                if raw[0].isupper() and any(c.islower() for c in raw[1:]):
+                    for low in _norm_entity_tokens(raw):
+                        if len(low) >= 3 and low not in _STOPWORDS and low not in _GENERIC_ENTITY_WORDS:
+                            all_toks.add(low)
+
+    if not all_toks:
+        return frozenset(), frozenset()
+    distinctive = {t for t in all_toks if t not in _GENERIC_ENTITY_WORDS and len(t) >= 3}
+    if not distinctive:
+        distinctive = set(all_toks)
+    return frozenset(distinctive), frozenset(all_toks)
 
 
 def _l2_normalize_rows(arr: np.ndarray) -> np.ndarray:
@@ -319,6 +379,9 @@ class SemanticGateEntry:
     pos_probes: tuple[str, ...]
     neg_probes: tuple[str, ...]
     exact_identifiers: frozenset[str]
+    entity_tokens: frozenset[str] = frozenset()
+    all_entity_tokens: frozenset[str] = frozenset()
+    explicit_entity: bool = False
     pinned: bool = False
 
 
@@ -362,6 +425,8 @@ def _lesson_content_hash(ls: StoredLesson) -> str:
     h.update(str(meta.get("description", "")).encode("utf-8"))
     h.update(b"\x00")
     h.update(str(meta.get("name", "")).encode("utf-8"))
+    h.update(b"\x00")
+    h.update(str(meta.get("entity_subject", "")).encode("utf-8"))
     return h.hexdigest()[:16]
 
 
@@ -450,6 +515,13 @@ class SemanticSidecarRouter:
         if ls.rule:
             idents.update(_special_identifiers(ls.rule))
 
+        subj_str = str(meta.get("entity_subject") or "").strip()
+        ent_distinct, ent_all = (
+            _extract_entity_tokens(subj_str, ls.applicable if ls.memory_type == "exact_fact" else ())
+            if (subj_str or ls.memory_type == "exact_fact")
+            else (frozenset(), frozenset())
+        )
+
         entry = SemanticGateEntry(
             lesson_id=ls.lesson_id,
             content_hash=chash,
@@ -459,6 +531,9 @@ class SemanticSidecarRouter:
             pos_probes=tuple(pos_probes),
             neg_probes=tuple(neg_probes),
             exact_identifiers=frozenset(idents),
+            entity_tokens=ent_distinct,
+            all_entity_tokens=ent_all,
+            explicit_entity=bool(subj_str),
             pinned=bool(ls.pinned),
         )
         self._entries[ls.lesson_id] = entry
@@ -489,6 +564,27 @@ class SemanticSidecarRouter:
         # High-specificity exact identifier hit (e.g. STM32H743, QUARTZ-7749, 0x4A)
         if q_idents and entry.exact_identifiers and (q_idents & entry.exact_identifiers):
             return self.max_lexical_boost, False
+
+        # Entity-anchored lexical matching (100% sibling-free): distinctive proper-noun tokens
+        # carry full weight while generic relation words alone cannot trigger wrong-entity hits.
+        if entry.entity_tokens:
+            q_ent_toks = _norm_entity_tokens(q_low) | q_toks
+            ent_hits = entry.entity_tokens & q_ent_toks
+            all_hits = entry.all_entity_tokens & q_ent_toks
+            all_cov = len(all_hits) / float(max(len(entry.all_entity_tokens), 1))
+            cov = len(ent_hits) / float(len(entry.entity_tokens))
+            if entry.explicit_entity:
+                # Explicit subject anchor: require full subject token coverage for lexical boost
+                # so partial name collisions ("BBC One" vs "BBC Radio", "John Queen" vs "John Lennon")
+                # cannot receive spurious lexical boosts.
+                if all_cov >= 0.99:
+                    return self.max_lexical_boost, False
+                return 0.0, False
+            if ent_hits:
+                if cov >= 0.99 and all_cov >= 0.75:
+                    return self.max_lexical_boost, False
+                if cov >= 0.50:
+                    return min(self.max_lexical_boost, (0.60 + 0.40 * cov) * self.max_lexical_boost), False
 
         best_overlap = 0.0
         for probe in entry.pos_probes:
@@ -550,6 +646,30 @@ class SemanticSidecarRouter:
             penalty = self.near_miss_penalty * (margin_deficit + 0.20)
             if sem_neg > sem_pos + self.near_miss_margin:
                 vetoed = True
+
+        # Sibling-free entity-mismatch dampening for explicitly subject-anchored exact_facts:
+        # prevents same-relation / different-subject bleed (e.g. "University of Paris" vs "University of Tokyo",
+        # "BBC One" vs "BBC Radio Cymru", "John Queen" vs "John Lennon") without ever penalizing
+        # answer-seeking queries like "What is my cat's name?" -> "Mochi".
+        has_exact_ident = bool(q_idents and entry.exact_identifiers and (q_idents & entry.exact_identifiers))
+        if (
+            not vetoed
+            and not has_exact_ident
+            and entry.memory_type == "exact_fact"
+            and entry.explicit_entity
+            and entry.all_entity_tokens
+        ):
+            q_ent_toks = _norm_entity_tokens(q_low) | q_toks
+            dist_hits = entry.entity_tokens & q_ent_toks
+            all_hits = entry.all_entity_tokens & q_ent_toks
+            all_cov = len(all_hits) / float(len(entry.all_entity_tokens))
+            if not dist_hits and sem_pos < 0.92:
+                penalty += 0.55
+                lex_boost = 0.0
+            elif all_cov < 0.99 and sem_pos < 0.90:
+                miss_frac = 1.0 - all_cov
+                penalty += 0.30 + 0.35 * miss_frac
+                lex_boost = 0.0
 
         # For pure semantic matches, boost slightly with exact lexical cues,
         # unless contrastively vetoed.

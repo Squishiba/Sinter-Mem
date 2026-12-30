@@ -30,6 +30,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass
 import hashlib
 import math
+import re
 from typing import Any
 
 import torch
@@ -37,6 +38,16 @@ from torch import nn
 from torch.nn import functional as F
 
 from .canonical_bridge import CanonicalSpec, VersionedPadCheckpointStore
+
+_PAD_TOK_RE = re.compile(r"[a-z0-9][a-z0-9_\-]{1,}")
+_PAD_STOPWORDS: frozenset[str] = frozenset({
+    "the", "and", "for", "that", "this", "with", "from", "have", "has", "had",
+    "was", "were", "are", "been", "being", "what", "when", "where", "who",
+    "why", "how", "which", "did", "does", "do", "can", "could", "would",
+    "should", "will", "about", "into", "your", "their", "they", "them", "she",
+    "her", "his", "him", "you", "our", "not", "but", "all", "any", "some",
+    "just", "very", "also", "then", "than", "there", "here", "one", "two",
+})
 
 
 @dataclass
@@ -471,12 +482,14 @@ class PersistentMoEWeightPad(nn.Module):
         self,
         query_key: torch.Tensor,
         *,
+        query_text: str | None = None,
         reheat: bool = True,
         exact_top_k: int = 2,
         exact_min_cos: float = 0.52,
         exact_margin: float | None = None,
         exact_min_secondary_cos: float = 0.55,
         exact_use_heat_weighting: bool = False,
+        exact_lexical_weight: float = 0.28,
     ) -> PadReadResult:
         """Read continuous lived state from W_fast + Top-k MoE banks + W_slow + Exact anchors."""
         device = self.W_fast.device
@@ -524,19 +537,45 @@ class PersistentMoEWeightPad(nn.Module):
             frac = min(1.0, (avail - self.cfg.min_recall_cos) / max(1.0 - self.cfg.min_recall_cos, 1e-6))
             gain_bias = self.cfg.gain_min_bias + frac * (self.cfg.gain_active_bias - self.cfg.gain_min_bias)
 
-        # 4. Dual-Mode Exact Anchor lookup (continuous heat + adaptive margin gating + reconsolidation!)
+        # 4. Dual-Mode Exact Anchor lookup (continuous heat + optional IDF rare-token hybrid + adaptive margin!)
         exact_hits: list[dict[str, Any]] = []
         if self.exact_anchors and exact_top_k > 0:
             k_cpu = k.cpu()
+            q_toks: set[str] = set()
+            anchor_toks_list: list[set[str]] = []
+            idf_map: dict[str, float] = {}
+            use_lex = bool(query_text and query_text.strip() and exact_lexical_weight > 0.0)
+            if use_lex:
+                q_toks = {t for t in _PAD_TOK_RE.findall(str(query_text).lower()) if t not in _PAD_STOPWORDS}
+                if q_toks:
+                    df: dict[str, int] = {}
+                    for anc in self.exact_anchors:
+                        atoks = {t for t in _PAD_TOK_RE.findall(str(anc.get("text") or "").lower()) if t not in _PAD_STOPWORDS}
+                        anchor_toks_list.append(atoks)
+                        for t in atoks:
+                            df[t] = df.get(t, 0) + 1
+                    n_anc = float(len(self.exact_anchors))
+                    for t in q_toks:
+                        idf_map[t] = math.log(1.0 + (n_anc + 1.0) / (df.get(t, 0) + 1.0))
+                else:
+                    use_lex = False
+
             scored: list[tuple[float, float, dict[str, Any]]] = []
-            for anc in self.exact_anchors:
+            q_idf_sum = sum(idf_map.values()) if use_lex else 1.0
+            for idx_a, anc in enumerate(self.exact_anchors):
                 self._normalize_anchor_fields(anc)
                 raw_cos = float(torch.dot(anc["key_vec"], k_cpu).item())
-                if raw_cos < exact_min_cos:
+                lex_bonus = 0.0
+                if use_lex and q_idf_sum > 1e-6:
+                    shared = q_toks & anchor_toks_list[idx_a]
+                    if shared:
+                        lex_bonus = float(exact_lexical_weight) * (sum(idf_map[t] for t in shared) / q_idf_sum)
+                hybrid_cos = min(1.0, raw_cos + lex_bonus)
+                if hybrid_cos < exact_min_cos:
                     continue
                 heat = 1.0 if anc.get("pinned", False) else float(anc.get("heat", 1.0))
-                eff = raw_cos * (0.55 + 0.45 * min(1.0, max(0.0, heat))) if exact_use_heat_weighting else raw_cos
-                scored.append((eff, raw_cos, anc))
+                eff = hybrid_cos * (0.55 + 0.45 * min(1.0, max(0.0, heat))) if exact_use_heat_weighting else hybrid_cos
+                scored.append((eff, hybrid_cos, anc))
             scored.sort(key=lambda x: x[0], reverse=True)
 
             selected: list[tuple[float, float, dict[str, Any]]] = []

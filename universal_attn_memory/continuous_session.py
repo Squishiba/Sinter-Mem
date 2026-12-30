@@ -67,8 +67,8 @@ class ContinuousSessionConfig:
     # Continuous retrieval & Adaptive Margin Gating (prevents cross-entity bleed!)
     recall_top_k: int = 3
     recall_min_cos: float = 0.35
-    recall_margin: float = 0.06
-    recall_min_secondary_cos: float = 0.55
+    recall_margin: float = 0.10
+    recall_min_secondary_cos: float = 0.42
     use_heat_weighting: bool = True
     # Generation defaults for local HF PyTorch hosts
     max_new_tokens: int = 128
@@ -516,16 +516,20 @@ class ContinuousSinterSession:
         top_k: int | None = None,
         min_cos: float | None = None,
         margin: float | None = None,
+        min_secondary_cos: float | None = None,
     ) -> PadReadResult:
         """Query ``M_theta`` with adaptive margin gating and optional reconsolidation."""
         q_key = self.encoder.encode_slots([query])[0][0]
         return self.pad.read(
             q_key,
+            query_text=query,
             reheat=reheat,
             exact_top_k=self.cfg.recall_top_k if top_k is None else int(top_k),
             exact_min_cos=self.cfg.recall_min_cos if min_cos is None else float(min_cos),
             exact_margin=self.cfg.recall_margin if margin is None else margin,
-            exact_min_secondary_cos=self.cfg.recall_min_secondary_cos,
+            exact_min_secondary_cos=(
+                self.cfg.recall_min_secondary_cos if min_secondary_cos is None else float(min_secondary_cos)
+            ),
             exact_use_heat_weighting=self.cfg.use_heat_weighting,
         )
 
@@ -2304,6 +2308,7 @@ class ContinuousModeController:
 
                 rr = cs.pad.read(
                     q_key,
+                    query_text=user_text,
                     reheat=False,  # Reheat only the winning cross-core memories below!
                     exact_top_k=cs.cfg.recall_top_k,
                     exact_min_cos=cs.cfg.recall_min_cos,

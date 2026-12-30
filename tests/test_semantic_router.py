@@ -551,12 +551,61 @@ def test_real_minilm_cpu_paraphrase_if_cached() -> None:
     )
 
 
+def test_explicit_entity_scoping_and_zero_sibling_drift() -> None:
+    """Explicit entity_subject exact_facts reject partial-name / neighbor bleed while
+    keeping exact-subject recall and 0.000000 sibling drift."""
+    router = SemanticSidecarRouter(HashNgramEmbedder(dim=384), fact_threshold=0.40)
+    l_bbc = StoredLesson(
+        lesson_id="ENT-BBC",
+        rule="BBC One is owned by DemoCorp.",
+        memory_type="exact_fact",
+        applicable=["BBC One, by", "BBC One"],
+        metadata={"entity_subject": "BBC One"},
+    )
+    l_john = StoredLesson(
+        lesson_id="ENT-JOHN",
+        rule="John Queen is a citizen of Mars.",
+        memory_type="exact_fact",
+        applicable=["John Queen, who is a citizen of", "John Queen"],
+        metadata={"entity_subject": "John Queen"},
+    )
+    l_cat = StoredLesson(
+        lesson_id="IMPLICIT-CAT",
+        rule="My cats are named Tracer and Susie.",
+        memory_type="exact_fact",
+        applicable=["What are my cats named?"],
+    )
+    pool_small = [l_bbc, l_cat]
+    pool_large = [l_bbc, l_john, l_cat]
+
+    # Exact subject fires
+    r_exact = router.route_lessons("Who owns BBC One?", pool_large, max_active=1)
+    assert [m.lesson_id for m in r_exact.matched] == ["ENT-BBC"], f"Expected ENT-BBC, got {r_exact.scores}"
+
+    # Partial-name neighbor ("BBC Radio Cymru" vs "BBC One", "John Lennon" vs "John Queen") must NOT fire
+    r_nbr1 = router.route_lessons("BBC Radio Cymru, by", pool_large, max_active=1)
+    assert r_nbr1.matched == [], f"Neighbor false fire on BBC Radio Cymru: {r_nbr1.scores}"
+    r_nbr2 = router.route_lessons("John Lennon, who is a citizen of", pool_large, max_active=1)
+    assert r_nbr2.matched == [], f"Neighbor false fire on John Lennon: {r_nbr2.scores}"
+
+    # Implicit answer-seeking fact is NOT dampened
+    r_cat = router.route_lessons("What are my cats named?", pool_large, max_active=1)
+    assert [m.lesson_id for m in r_cat.matched] == ["IMPLICIT-CAT"], f"Implicit cat missed: {r_cat.scores}"
+
+    # 0.000000 sibling drift when adding/removing ENT-JOHN
+    s_small = router.route_lessons("Who owns BBC One?", pool_small).scores["ENT-BBC"].score
+    s_large = router.route_lessons("Who owns BBC One?", pool_large).scores["ENT-BBC"].score
+    assert abs(s_small - s_large) == 0.0, f"Sibling drift detected: {s_small} vs {s_large}"
+    print("[PASS] test_explicit_entity_scoping_and_zero_sibling_drift")
+
+
 def main() -> None:
     test_exports_and_cli_flags()
     test_sibling_free_and_self_tuning()
     test_hosted_proxy_cache_safe_openai_and_anthropic()
     test_hosted_anthropic_multi_user_vault_no_key_leak()
     test_real_minilm_cpu_paraphrase_if_cached()
+    test_explicit_entity_scoping_and_zero_sibling_drift()
     print("ALL test_semantic_router.py CHECKS PASSED")
 
 

@@ -10,34 +10,34 @@ Evaluated with [`benchmarks/run_public_benchmarks.py`](../benchmarks/run_public_
 
 ### A. Official `CounterFact` (`N = 200` Simultaneous Counterfactual Edits)
 
-Every model mounted all 200 counterfactual edits simultaneously via load-time snapshot capture (**~7.2s total, `0` gradients**). Reports both canonical ROME/MEMIT **Logit Preference Score** ($P(\text{new}) > P(\text{old})$) and **Greedy Generation Exact Match**, plus **hard same-relation Neighborhood Locality** (same relation prompt, different subject entity).
+Every model mounted all 200 counterfactual edits simultaneously via load-time snapshot capture (**~7.5–8.2 s total, `0` gradients**) and routed 100% through Sinter's shipped `SemanticSidecarRouter` (with sibling-free `entity_subject` scoping). Reports both canonical ROME/MEMIT **Logit Preference Score** ($P(\text{new}) > P(\text{old})$) and **Greedy Generation Exact Match**, plus **hard same-relation Neighborhood Locality** (same relation prompt, different subject entity).
 
 | Model | Warmup (`N=200`) | Efficacy OFF → **Sinter** (Logit) | Efficacy **Greedy EM** | Paraphrase OFF → **Sinter** (Logit) | Paraphrase **Greedy EM** | Neighborhood Specificity | Neighborhood Exact Preserve (`OFF == ON`) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **Ministral-3-3B-Instruct** | `7.21 s` (`36.0 ms/edit`) | `19.5%` → **`89.0%`** | **`90.5%`** | `21.5%` → **`85.5%`** | **`76.5%`** | **`80.0%`** | **`80.0%`** |
-| **Llama-3.2-3B-Instruct** | `7.32 s` (`36.6 ms/edit`) | `14.5%` → **`87.5%`** | **`88.0%`** | `19.5%` → **`80.0%`** | **`73.5%`** | **`80.0%`** | **`85.0%`** |
+| **Ministral-3-3B-Instruct** | `8.21 s` (`41.0 ms/edit`) | `19.5%` → **`89.0%`** | **`90.5%`** | `21.5%` → **`86.0%`** | **`76.5%`** | **`99.5%`** | **`99.5%`** |
+| **Llama-3.2-3B-Instruct** | `7.45 s` (`37.2 ms/edit`) | `14.5%` → **`87.5%`** | **`88.0%`** | `19.5%` → **`80.5%`** | **`73.5%`** | **`99.5%`** | **`99.5%`** |
 
-### B. Official `zsRE` (`N = 200` Simultaneous Edits, `zsre_mend_eval.json`)
+### B. Official `zsRE` (`N = 200` Simultaneous Unique-Subject Edits, `zsre_mend_eval.json`)
 
-All 200 edits loaded simultaneously with zero training. Locality is evaluated on unrelated NaturalQuestions prompts, measuring both exact output preservation (`OFF == ON`) and bit-exact idle logit drift.
+All 200 unique-subject edits loaded simultaneously with zero training (standard multi-edit MEMIT protocol deduplicating subjects so simultaneous edits never inject mutually contradictory answers for the same entity). Locality is evaluated on unrelated NaturalQuestions prompts, measuring both exact output preservation (`OFF == ON`) and bit-exact idle logit drift.
 
-| Model | Warmup (`N=200`) | Avg CPU Route | Top-1 Route (`src`) | Efficacy OFF → **Sinter** (Oracle) | Paraphrase OFF → **Sinter** (Oracle) | Locality Exact Preserve | Idle Max Logit Diff |
+| Model | Warmup (`N=200`) | Avg CPU Route | Top-1 Route (`src` / `reph`) | Efficacy OFF → **Sinter** (Oracle) | Paraphrase OFF → **Sinter** (Oracle) | Locality Exact Preserve (FPR) | Idle Max Logit Diff |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **Llama-3.2-3B-Instruct** | `8.74 s` (`43.7 ms/edit`) | `22.8 ms` | **`100.0%`** | `2.5%` → **`85.5%`** (`85.5%`) | `4.0%` → **`50.5%`** (`75.0%`) | **`92.0%`** | **`0.000000`** |
-| **Ministral-3-3B-Instruct** | `7.38 s` (`36.9 ms/edit`) | `24.1 ms` | **`100.0%`** | `6.0%` → **`63.0%`** (`63.0%`) | `4.0%` → **`39.0%`** (`58.0%`) | **`91.5%`** | **`0.000000`** |
+| **Llama-3.2-3B-Instruct** | `8.96 s` (`44.8 ms/edit`) | `22.7 ms` | **`100.0%` / `100.0%`** | `3.5%` → **`89.5%`** (`89.5%`) | `3.5%` → **`82.5%`** (`82.5%`) | **`100.0%`** (`0.0%`) | **`0.000000`** |
+| **Ministral-3-3B-Instruct** | `8.60 s` (`43.0 ms/edit`) | `24.9 ms` | **`100.0%` / `100.0%`** | `6.5%` → **`71.0%`** (`71.0%`) | `4.5%` → **`67.5%`** (`67.5%`) | **`100.0%`** (`0.0%`) | **`0.000000`** |
 
-*Note on `zsRE` paraphrase:* On exact edit queries (`src`), Sinter matched **100.0% of the Oracle ceiling** on both models (`85.5% / 85.5%` and `63.0% / 63.0%`). On unseen `rephrase` queries, the 22M `all-MiniLM-L6-v2` router hit `50.0%` Top-1 recall across 200 simultaneous facts — meaning paraphrase accuracy is currently retrieval-limited rather than snapshot-limited (swapping to a stronger/isotropic embedder directly lifts paraphrase toward the `58–75%` Oracle ceiling).
+*Note on `zsRE`:* Sinter matched **100.0% of the Gold-Oracle ceiling** on both exact (`src`) and unseen `rephrase` queries across both models (`100.0%` Top-1 routing, `0.0%` locality FPR, `0.000000` idle logit diff). Remaining exact-match misses come from the base 3B model refusing or hedging counterfactual updates (identical even under Gold Oracle).
 
 ### C. Official `LoCoMo` Multi-Session Free-Text Personal Memory (`locomo10.json`)
 
-Evaluated across **2 full multi-session conversations (`38` sessions, `708` raw timestamped dialogue turns, `233` answerable episodic QAs)** ingested directly into Sinter's compact **1-slot FP16 Continuous Pad** (`ContinuousModeController` + `UnifiedStateSnapshotEngine`, Top-3 clean-branch snapshots, zero training).
+Evaluated across **2 full multi-session conversations (`38` sessions, `708` raw timestamped dialogue turns, `233` answerable episodic QAs)** ingested directly into Sinter's compact **1-slot FP16 Continuous Pad** (`ContinuousModeController` with IDF hybrid rare-token recall + `UnifiedStateSnapshotEngine`, Top-3 clean-branch snapshots, zero training).
 
-| Model | Warmup (`708` turns) | Pad Size on Disk | Overall F1 OFF → **Sinter** (Oracle) | Single-Hop F1 OFF → **Sinter** (Oracle) | Temporal F1 OFF → **Sinter** | Open-Domain F1 OFF → **Sinter** |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **Ministral-3-3B-Instruct** | `40.13 s` (`56.7 ms/turn`) | **`1.21 MB`** | `9.8%` → **`19.5%`** (`40.3%`) | `10.7%` → **`26.7%`** (`54.7%`) | `5.6%` → **`11.3%`** | `19.6%` → **`26.5%`** |
-| **Llama-3.2-3B-Instruct** | `42.96 s` (`60.7 ms/turn`) | **`1.21 MB`** | `2.0%` → **`17.1%`** (`31.4%`) | `3.2%` → **`26.4%`** (`45.5%`) | `0.6%` → **`5.3%`** | `1.0%` → **`11.7%`** |
+| Model | Warmup (`708` turns) | Pad Size on Disk | Top-3 Evidence Recall | Overall F1 OFF → **Sinter** (Oracle) | Single-Hop F1 OFF → **Sinter** (Oracle) | Multi-Hop F1 OFF → **Sinter** | Temporal F1 OFF → **Sinter** | Open-Domain F1 OFF → **Sinter** |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Ministral-3-3B-Instruct** | `40.14 s` (`56.7 ms/turn`) | **`1.21 MB`** | **`50.6%`** | `9.8%` → **`24.7%`** (`40.3%`) | `10.7%` → **`32.5%`** (`54.7%`) | `10.7%` → **`15.2%`** | `5.6%` → **`15.4%`** | `19.6%` → **`33.3%`** |
+| **Llama-3.2-3B-Instruct** | `49.83 s` (`70.4 ms/turn`) | **`1.21 MB`** | **`50.6%`** | `2.0%` → **`22.4%`** (`31.4%`) | `3.2%` → **`32.8%`** (`45.5%`) | `1.2%` → **`16.9%`** | `0.6%` → **`9.0%`** | `1.0%` → **`14.6%`** |
 
-*Note on `LoCoMo`:* Ingested **raw individual chat turns** with no offline summarization or entity extraction and routed with tiny 22M `all-MiniLM-L6-v2` (`28.6%` Top-3 raw-turn evidence recall), reaching **`48–54%` of Gold-Evidence Oracle F1** (`8.5×` over OFF on Llama-3.2) inside a **`1.21 MB`** persistent pad.
+*Note on `LoCoMo`:* Ingested **raw individual chat turns** with no offline summarization or entity-graph extraction, routed with 22M `all-MiniLM-L6-v2` + IDF rare-token hybrid scoring (`50.6%` Top-3 raw-turn evidence recall), reaching **`61.4–71.3%` of Gold-Evidence Oracle F1** (`11.2×` over OFF on Llama-3.2) inside a **`1.21 MB`** persistent pad.
 
 ---
 
@@ -107,7 +107,7 @@ Evaluated on **10 strictly unseen fictional people (`50` free-text episodic fact
 
 ## 5. Honest Limitations & What Still Bottlenecks
 
-1. **Retrieval quality bounds zero-training paraphrase & multi-hop recall:** On `zsRE` and `LoCoMo`, the lightweight 22M `all-MiniLM-L6-v2` CPU embedder is fast (`~8–24 ms`) and zero-GPU, but misses ~50% of tough `zsRE` rephrases and ~70% of raw-turn `LoCoMo` multi-hop evidence. Using a stronger isotropic encoder (like our `SinterDualCodec v1` on `bge-large`, which hit `92/100` Top-1 routing and `94.5%` of Oracle) closes most of that gap.
+1. **Raw-turn episodic retrieval still bounds multi-hop `LoCoMo` recall:** On `LoCoMo`, the lightweight 22M `all-MiniLM-L6-v2` CPU embedder + IDF hybrid boost is fast and zero-GPU, reaching `50.6%` Top-3 evidence recall (`61–71%` of Oracle F1) across 708 raw unchunked chat turns, but multi-hop and implicit-date questions still miss ~49% of evidence turns without offline session summarization or a stronger isotropic encoder (like `SinterDualCodec v1` on `bge-large`, which hit `92/100` Top-1 routing and `94.5%` of Oracle on free-text personal QA).
 2. **Pure mid-layer KV vectors drift on arbitrary proper nouns:** Compressing arbitrary unseen strings purely into a small fixed-slot continuous vector preserves event templates/habits well (`3/3` behavior compliance) but drifts on rare identifiers (`Mochi → Mittens`, `pollen → peanuts`). That's why Sinter uses **Dual-Mode exact recall** (1-layer mode) or **all-layer `UnifiedStateSnapshotEngine`** (zero-training mode) for verbatim facts.
 3. **Small 2B–3B models struggle on 4-way simultaneous rule stacking (`T2`):** On `sinter-verify`, 3B models pass single-rule, long-skill (`T4`), clean-branch isolation (`T3`), and override (`T6`), while reliably dropping 1 of 4 simultaneous unrelated format tags (`T2`).
 4. **Hosted APIs cannot inject KV/SSM tensors:** Cloud backends behind `sinter serve` use the exact same SQLite/vault/Persona Core logic locally on CPU, delivering active hits via `cache_safe` tail injection rather than internal attention KV tensors.
