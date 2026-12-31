@@ -769,6 +769,52 @@ class PersistentMoEWeightPad(nn.Module):
             exact_anchors=exact_hits,
         )
 
+    def reheat_anchors(
+        self,
+        anchor_ids: list[str] | set[str] | tuple[str, ...],
+        *,
+        z_slots: torch.Tensor | None = None,
+    ) -> dict[str, float]:
+        """Reheat recalled anchors in place and promote repeatedly recalled traces into ``W_slow``."""
+        id_set = {str(aid) for aid in anchor_ids if aid}
+        if not id_set:
+            return {}
+        device = self.W_fast.device
+        z_ref = (
+            z_slots.detach().to(device)
+            if isinstance(z_slots, torch.Tensor) and z_slots.numel() > 0
+            else torch.zeros((self.cfg.num_slots, self.cfg.canonical_dim), device=device)
+        )
+        updated_heats: dict[str, float] = {}
+        for anc in self.exact_anchors:
+            self._normalize_anchor_fields(anc)
+            aid = str(anc["anchor_id"])
+            if aid not in id_set:
+                continue
+            heat_before = float(anc.get("heat", 1.0))
+            anc["recall_count"] = int(anc.get("recall_count", 0)) + 1
+            if anc.get("pinned", False):
+                anc["heat"] = 1.0
+            else:
+                anc["heat"] = min(1.0, heat_before + float(self.cfg.bank_reheat_boost))
+            if (
+                not anc.get("core", False)
+                and int(anc["recall_count"]) >= int(self.cfg.consolidate_recall_threshold)
+            ):
+                anc["core"] = True
+                with torch.enable_grad():
+                    self.slow_bank.online_write(
+                        anc["key_vec"].to(device),
+                        z_ref,
+                        steps=1,
+                        lr=self.cfg.slow_online_lr,
+                        momentum=0.85,
+                        weight_decay=self.cfg.slow_weight_decay,
+                        turn_idx=int(self.turn_counter.item()),
+                    )
+            updated_heats[aid] = round(float(anc["heat"]), 4)
+        return updated_heats
+
     def pin_anchor(self, anchor_id: str, pinned: bool = True) -> bool:
         """Pin or unpin an anchor by ID so core truths never fade."""
         for anc in self.exact_anchors:

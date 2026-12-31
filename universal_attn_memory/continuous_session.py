@@ -25,6 +25,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, field
 import hashlib
 import json
+import math
 from pathlib import Path
 import re
 import shutil
@@ -36,7 +37,16 @@ import torch
 from torch.nn import functional as F
 
 from .canonical_bridge import CanonicalSpec, VersionedPadCheckpointStore
-from .moe_weight_pad import PadConfig, PadReadResult, PersistentMoEWeightPad, split_memory_sentences
+from .moe_weight_pad import (
+    PadConfig,
+    PadReadResult,
+    PersistentMoEWeightPad,
+    _PAD_STOPWORDS,
+    _PAD_TOK_RE,
+    _pad_stem,
+    _pad_tokenize,
+    split_memory_sentences,
+)
 from .sinter_codec import EmbedderPadAdapter
 from .state_snapshot import (
     SystemDelimiters,
@@ -70,6 +80,13 @@ class ContinuousSessionConfig:
     recall_margin: float = 0.22
     recall_min_secondary_cos: float = 0.38
     use_heat_weighting: bool = True
+    # Zero-LLM 2-Hop Bridge Expansion & Chronological Neighbor Stitching (0 extra RAM/VRAM)
+    enable_two_hop_recall: bool = True
+    two_hop_bridge_terms: int = 6
+    two_hop_candidate_k: int = 10
+    two_hop_query_blend: float = 0.35
+    enable_neighbor_expansion: bool = True
+    stitch_top_neighbors: int = 2
     # Generation defaults for local HF PyTorch hosts
     max_new_tokens: int = 128
     # Checkpoint autosave cadence (0 = manual save only)
@@ -544,34 +561,133 @@ class ContinuousSinterSession:
 
         if self.reranker is not None and eff_k > 0 and self.pad.exact_anchors:
             cand_k = max(int(rerank_candidates), eff_k * 5)
+            stage1_min = max(0.0, eff_min_cos - 0.15)
             stage1 = self.pad.read(
                 q_key,
                 query_text=query,
                 reheat=False,
                 exact_top_k=cand_k,
-                exact_min_cos=max(0.0, eff_min_cos - 0.15),
+                exact_min_cos=stage1_min,
                 exact_margin=None,
                 exact_min_secondary_cos=0.0,
                 exact_use_heat_weighting=self.cfg.use_heat_weighting,
             )
+            rr_cache: dict[str, float] = {}
+            cands = stage1.exact_anchors
+            if cands and (self.cfg.enable_two_hop_recall or self.cfg.enable_neighbor_expansion):
+                cands = _expand_two_hop_and_neighbors(
+                    self.pad,
+                    self.encoder,
+                    q_key,
+                    query,
+                    cands,
+                    reranker=self.reranker,
+                    enable_two_hop=self.cfg.enable_two_hop_recall,
+                    bridge_terms_k=self.cfg.two_hop_bridge_terms,
+                    hop2_top_k=self.cfg.two_hop_candidate_k,
+                    hop2_min_cos=stage1_min,
+                    query_blend=self.cfg.two_hop_query_blend,
+                    use_heat_weighting=self.cfg.use_heat_weighting,
+                    enable_neighbor_expansion=self.cfg.enable_neighbor_expansion,
+                    rerank_min_logit=rerank_min_logit,
+                    rerank_score_cache=rr_cache,
+                )
             reranked = _rerank_anchor_hits(
                 self.reranker,
                 query,
-                stage1.exact_anchors,
+                cands,
                 top_k=eff_k,
                 min_logit=rerank_min_logit,
+                score_cache=rr_cache,
             )
+            if reranked and self.cfg.stitch_top_neighbors > 0:
+                reranked = _stitch_chronological_neighbors(
+                    self.pad,
+                    q_key,
+                    query,
+                    reranked,
+                    reranker=self.reranker,
+                    max_stitch_parents=self.cfg.stitch_top_neighbors,
+                    rerank_score_cache=rr_cache,
+                )
             if reheat and reranked:
-                reheat_ids = {str(h["anchor_id"]) for h in reranked}
-                for anc in self.pad.exact_anchors:
-                    self.pad._normalize_anchor_fields(anc)
-                    if anc["anchor_id"] in reheat_ids:
-                        anc["recall_count"] = int(anc.get("recall_count", 0)) + 1
-                        if anc.get("pinned"):
-                            anc["heat"] = 1.0
-                        else:
-                            anc["heat"] = min(1.0, float(anc.get("heat", 1.0)) + float(self.pad.cfg.bank_reheat_boost))
+                updated = self.pad.reheat_anchors(
+                    [str(h["anchor_id"]) for h in reranked],
+                    z_slots=stage1.z_slots,
+                )
+                for h in reranked:
+                    aid = str(h["anchor_id"])
+                    if aid in updated:
+                        h["heat"] = updated[aid]
             stage1.exact_anchors = reranked
+            return stage1
+
+        if (
+            eff_k > 0
+            and len(self.pad.exact_anchors) >= 2
+            and (self.cfg.enable_two_hop_recall or self.cfg.stitch_top_neighbors > 0)
+        ):
+            stage1 = self.pad.read(
+                q_key,
+                query_text=query,
+                reheat=False,
+                exact_top_k=max(eff_k, 8),
+                exact_min_cos=eff_min_cos,
+                exact_margin=None,
+                exact_min_secondary_cos=0.0,
+                exact_use_heat_weighting=self.cfg.use_heat_weighting,
+            )
+            if not stage1.exact_anchors:
+                return stage1
+            cands = stage1.exact_anchors
+            if self.cfg.enable_two_hop_recall:
+                cands = _expand_two_hop_and_neighbors(
+                    self.pad,
+                    self.encoder,
+                    q_key,
+                    query,
+                    cands,
+                    reranker=None,
+                    enable_two_hop=True,
+                    bridge_terms_k=self.cfg.two_hop_bridge_terms,
+                    hop2_top_k=self.cfg.two_hop_candidate_k,
+                    hop2_min_cos=eff_min_cos,
+                    query_blend=self.cfg.two_hop_query_blend,
+                    use_heat_weighting=self.cfg.use_heat_weighting,
+                    enable_neighbor_expansion=False,
+                )
+            cands.sort(key=lambda h: float(h.get("eff_score", h.get("score", 0.0))), reverse=True)
+            selected: list[dict[str, Any]] = [cands[0]]
+            top1_cos = float(cands[0].get("score", 0.0))
+            for h in cands[1:]:
+                if len(selected) >= eff_k:
+                    break
+                raw_cos = float(h.get("score", 0.0))
+                if eff_margin is not None:
+                    if raw_cos < top1_cos - float(eff_margin):
+                        continue
+                    if raw_cos < max(float(eff_min_cos), float(eff_min_sec)):
+                        continue
+                selected.append(h)
+            if selected and self.cfg.stitch_top_neighbors > 0:
+                selected = _stitch_chronological_neighbors(
+                    self.pad,
+                    q_key,
+                    query,
+                    selected,
+                    reranker=None,
+                    max_stitch_parents=self.cfg.stitch_top_neighbors,
+                )
+            if reheat and selected:
+                updated = self.pad.reheat_anchors(
+                    [str(h["anchor_id"]) for h in selected],
+                    z_slots=stage1.z_slots,
+                )
+                for h in selected:
+                    aid = str(h["anchor_id"])
+                    if aid in updated:
+                        h["heat"] = updated[aid]
+            stage1.exact_anchors = selected
             return stage1
 
         return self.pad.read(
@@ -722,12 +838,20 @@ class ContinuousSinterSession:
             anc_by_id = {
                 self.pad._normalize_anchor_fields(a)["anchor_id"]: a for a in self.pad.exact_anchors
             }
+            seen_snap_ids: set[str] = set()
             for hit in rr.exact_anchors:
-                anc = anc_by_id.get(hit["anchor_id"])
-                if anc is not None:
-                    snap, _ = self._ensure_anchor_snapshot(anc)
-                    if snap is not None:
-                        active_snaps.append(snap)
+                for aid in (
+                    hit["anchor_id"],
+                    (hit.get("stitched_neighbor") or {}).get("anchor_id"),
+                ):
+                    if not aid or str(aid) in seen_snap_ids:
+                        continue
+                    anc = anc_by_id.get(str(aid))
+                    if anc is not None:
+                        snap, _ = self._ensure_anchor_snapshot(anc)
+                        if snap is not None:
+                            active_snaps.append(snap)
+                            seen_snap_ids.add(str(aid))
             snaps_stacked = len(active_snaps)
             reply = self._generate_local_hf(
                 active_snaps,
@@ -736,7 +860,19 @@ class ContinuousSinterSession:
             )
         else:
             assert self._custom_generate_fn is not None
-            recalled_texts = [h["text"] for h in rr.exact_anchors]
+            recalled_texts: list[str] = []
+            seen_txt: set[str] = set()
+            for h in rr.exact_anchors:
+                t = str(h["text"])
+                if t not in seen_txt:
+                    recalled_texts.append(t)
+                    seen_txt.add(t)
+                nb = h.get("stitched_neighbor")
+                if isinstance(nb, dict) and nb.get("text"):
+                    nt = str(nb["text"])
+                    if nt not in seen_txt:
+                        recalled_texts.append(nt)
+                        seen_txt.add(nt)
             reply = str(self._custom_generate_fn(recalled_texts, history_msgs[:-1], user_message)).strip()
 
         # 4. Append turn to rolling window & smoothly graduate oldest turn into M_theta if over capacity
@@ -1017,6 +1153,267 @@ def _compute_epoch_trim_count(
     return epoch_start
 
 
+def _are_chronological_neighbors(a: dict[str, Any], b: dict[str, Any]) -> bool:
+    """Return True iff two adjacent anchors belong to the same sequential dialogue thread.
+
+    Prevents unrelated standalone ``remember()`` facts from being force-stitched together
+    while cleanly linking sequential session turns (``session_id``/``sess``) and graduated
+    rolling-window dialogue turns (``kind == "graduated_turn"``).
+    """
+    ma = a.get("meta") if isinstance(a.get("meta"), dict) else {}
+    mb = b.get("meta") if isinstance(b.get("meta"), dict) else {}
+    sa = ma.get("session_id") or ma.get("sess")
+    sb = mb.get("session_id") or mb.get("sess")
+    if sa or sb:
+        return bool(sa and sb and str(sa) == str(sb))
+    if ma.get("kind") == "graduated_turn" and mb.get("kind") == "graduated_turn":
+        sca = ma.get("scope")
+        scb = mb.get("scope")
+        if (sca or scb) and str(sca or "") != str(scb or ""):
+            return False
+        if "origin_turn" in ma and "origin_turn" in mb:
+            try:
+                return abs(int(ma["origin_turn"]) - int(mb["origin_turn"])) <= 2
+            except Exception:
+                pass
+        ta = ma.get("turn", a.get("turn", 0))
+        tb = mb.get("turn", b.get("turn", 0))
+        try:
+            return abs(int(ta) - int(tb)) <= 12
+        except Exception:
+            return True
+    return False
+
+
+def _anchor_to_hit_dict(
+    anc: dict[str, Any],
+    *,
+    score: float,
+    eff_score: float,
+) -> dict[str, Any]:
+    """Format a raw pad anchor dict into the standard ``PadReadResult.exact_anchors`` hit schema."""
+    heat = float(anc.get("heat", 1.0))
+    return {
+        "anchor_id": str(anc["anchor_id"]),
+        "score": round(float(score), 4),
+        "eff_score": round(float(eff_score), 4),
+        "heat": round(heat, 4),
+        "heat_before": round(heat, 4),
+        "recall_count": int(anc.get("recall_count", 0)),
+        "pinned": bool(anc.get("pinned", False)),
+        "core": bool(anc.get("core", False)),
+        "bank_id": int(anc.get("bank_id", -1)),
+        "text": str(anc.get("text") or ""),
+        "turn": int(anc.get("turn", 0)),
+        "meta": anc.get("meta") if isinstance(anc.get("meta"), dict) else {},
+    }
+
+
+def _expand_two_hop_and_neighbors(
+    pad: PersistentMoEWeightPad,
+    encoder: Any,
+    q_key: torch.Tensor,
+    query: str,
+    stage1_hits: list[dict[str, Any]],
+    *,
+    reranker: Any = None,
+    enable_two_hop: bool = True,
+    bridge_terms_k: int = 6,
+    hop2_top_k: int = 10,
+    hop2_min_cos: float = 0.0,
+    query_blend: float = 0.35,
+    use_heat_weighting: bool = True,
+    enable_neighbor_expansion: bool = True,
+    neighbor_seed_limit: int = 8,
+    rerank_min_logit: float = -0.5,
+    rerank_score_cache: dict[str, float] | None = None,
+) -> list[dict[str, Any]]:
+    """Zero-LLM 2-Hop IDF Bridge Expansion + Chronological Neighbor Candidate Pool Expansion.
+
+    Strictly idle-safe: if Stage-1 returns no candidates (or all seed logits are clearly
+    irrelevant under the Cross-Encoder), skips expansion with zero extra work and zero FPR.
+    """
+    if not stage1_hits or len(pad.exact_anchors) < 2:
+        return list(stage1_hits)
+
+    id_to_idx: dict[str, int] = {}
+    for idx_a, anc in enumerate(pad.exact_anchors):
+        pad._normalize_anchor_fields(anc)
+        id_to_idx[str(anc["anchor_id"])] = idx_a
+
+    cand_map: dict[str, dict[str, Any]] = {str(h["anchor_id"]): dict(h) for h in stage1_hits}
+
+    # 1. Zero-LLM 2-Hop Bridge Expansion (IDF-ranked non-query tokens from the best seed hit)
+    if enable_two_hop and bridge_terms_k > 0:
+        best_seed = stage1_hits[0]
+        if reranker is not None:
+            seed_pool = stage1_hits[: min(8, len(stage1_hits))]
+            seed_logits = reranker.score(query, [str(h.get("text") or "") for h in seed_pool])
+            if rerank_score_cache is not None:
+                for sh, lg in zip(seed_pool, seed_logits):
+                    rerank_score_cache[str(sh["anchor_id"])] = float(lg)
+            best_i = max(range(len(seed_logits)), key=lambda i: float(seed_logits[i]))
+            # Idle-turn guard: if even the best Stage-1 seed is clearly irrelevant, skip 2-hop!
+            if float(seed_logits[best_i]) < float(rerank_min_logit) - 1.0:
+                return list(stage1_hits)
+            best_seed = seed_pool[best_i]
+
+        n_docs = len(pad.exact_anchors)
+        df: dict[str, int] = {}
+        for anc in pad.exact_anchors:
+            for tok in set(_pad_tokenize(str(anc.get("text") or ""))):
+                df[tok] = df.get(tok, 0) + 1
+
+        q_toks = set(_pad_tokenize(query))
+        seed_text = str(best_seed.get("text") or "")
+        # Map stemmed token -> original surface word so neural & n-gram embedders see clean words
+        stem_to_surface: dict[str, str] = {}
+        for raw_w in _PAD_TOK_RE.findall(seed_text.lower()):
+            if len(raw_w) < 3 or raw_w.isdigit() or raw_w in _PAD_STOPWORDS:
+                continue
+            st = _pad_stem(raw_w)
+            if st not in q_toks and st not in stem_to_surface:
+                stem_to_surface[st] = raw_w
+        bterms = sorted(
+            stem_to_surface.keys(),
+            key=lambda t: (math.log(1.0 + n_docs / (df.get(t, 0) + 1.0)), t),
+            reverse=True,
+        )
+        chosen = [stem_to_surface[t] for t in bterms[: max(1, int(bridge_terms_k))]]
+        if chosen:
+            q2 = f"{query} {' '.join(chosen)}"
+            enc_q = getattr(encoder, "encode_query_slots", None)
+            q2_key = enc_q([q2])[0][0] if callable(enc_q) else encoder.encode_slots([q2])[0][0]
+            alpha = min(0.80, max(0.05, float(query_blend)))
+            q_blend = F.normalize(
+                (1.0 - alpha) * q_key.float() + alpha * q2_key.float(),
+                p=2,
+                dim=-1,
+                eps=1e-6,
+            )
+            hop2 = pad.read(
+                q_blend,
+                query_text=q2,
+                reheat=False,
+                exact_top_k=max(1, int(hop2_top_k)),
+                exact_min_cos=float(hop2_min_cos),
+                exact_margin=None,
+                exact_min_secondary_cos=0.0,
+                exact_use_heat_weighting=use_heat_weighting,
+            )
+            for h2 in hop2.exact_anchors:
+                aid2 = str(h2["anchor_id"])
+                if aid2 not in cand_map:
+                    hc = dict(h2)
+                    hc["hop"] = 2
+                    cand_map[aid2] = hc
+
+    # 2. Chronological Neighbor Pool Expansion (adjacent dialogue turns within same thread/session)
+    if enable_neighbor_expansion and neighbor_seed_limit > 0:
+        n_anc = len(pad.exact_anchors)
+        for h in list(cand_map.values())[: int(neighbor_seed_limit)]:
+            idx0 = id_to_idx.get(str(h["anchor_id"]))
+            if idx0 is None:
+                continue
+            anc0 = pad.exact_anchors[idx0]
+            for nb in (idx0 - 1, idx0 + 1):
+                if 0 <= nb < n_anc:
+                    anc_nb = pad.exact_anchors[nb]
+                    aid_nb = str(anc_nb["anchor_id"])
+                    if aid_nb not in cand_map and _are_chronological_neighbors(anc0, anc_nb):
+                        nb_hit = _anchor_to_hit_dict(
+                            anc_nb,
+                            score=float(h.get("score", 0.0)) * 0.88,
+                            eff_score=float(h.get("eff_score", 0.0)) * 0.88,
+                        )
+                        nb_hit["neighbor_of"] = str(h["anchor_id"])
+                        cand_map[aid_nb] = nb_hit
+
+    return list(cand_map.values())
+
+
+def _stitch_chronological_neighbors(
+    pad: PersistentMoEWeightPad,
+    q_key: torch.Tensor,
+    query: str,
+    winners: list[dict[str, Any]],
+    *,
+    reranker: Any = None,
+    max_stitch_parents: int = 2,
+    rerank_score_cache: dict[str, float] | None = None,
+    exclude_anchor_ids: set[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Attach the single best immediate chronological dialogue neighbor onto top surviving hits."""
+    if not winners or max_stitch_parents <= 0 or len(pad.exact_anchors) < 2:
+        return winners
+
+    id_to_idx: dict[str, int] = {}
+    for idx_a, anc in enumerate(pad.exact_anchors):
+        pad._normalize_anchor_fields(anc)
+        id_to_idx[str(anc["anchor_id"])] = idx_a
+
+    claimed_ids = {str(h["anchor_id"]) for h in winners}
+    if exclude_anchor_ids:
+        claimed_ids.update(str(x) for x in exclude_anchor_ids)
+    n_anc = len(pad.exact_anchors)
+    k_cpu = q_key.detach().float().cpu()
+    out = [dict(h) for h in winners]
+
+    for i in range(min(int(max_stitch_parents), len(out))):
+        hit = out[i]
+        idx0 = id_to_idx.get(str(hit["anchor_id"]))
+        if idx0 is None:
+            continue
+        anc0 = pad.exact_anchors[idx0]
+        nbs: list[int] = []
+        for nb in (idx0 - 1, idx0 + 1):
+            if 0 <= nb < n_anc:
+                anc_nb = pad.exact_anchors[nb]
+                aid_nb = str(anc_nb["anchor_id"])
+                if aid_nb not in claimed_ids and _are_chronological_neighbors(anc0, anc_nb):
+                    nbs.append(nb)
+        if not nbs:
+            continue
+        if len(nbs) == 1:
+            best_nb = nbs[0]
+        elif reranker is not None:
+            scores_nb: list[float] = []
+            missing_pos: list[int] = []
+            missing_docs: list[str] = []
+            for pos, nb in enumerate(nbs):
+                aid_nb = str(pad.exact_anchors[nb]["anchor_id"])
+                if rerank_score_cache is not None and aid_nb in rerank_score_cache:
+                    scores_nb.append(rerank_score_cache[aid_nb])
+                else:
+                    scores_nb.append(0.0)
+                    missing_pos.append(pos)
+                    missing_docs.append(str(pad.exact_anchors[nb].get("text") or ""))
+            if missing_docs:
+                new_logits = reranker.score(query, missing_docs)
+                for pos, lg in zip(missing_pos, new_logits):
+                    lg_f = float(lg)
+                    scores_nb[pos] = lg_f
+                    if rerank_score_cache is not None:
+                        rerank_score_cache[str(pad.exact_anchors[nbs[pos]]["anchor_id"])] = lg_f
+            best_nb = nbs[max(range(len(nbs)), key=lambda j: scores_nb[j])]
+        else:
+            best_nb = max(
+                nbs,
+                key=lambda nb: float(torch.dot(pad.exact_anchors[nb]["key_vec"].float().cpu(), k_cpu).item()),
+            )
+        anc_best = pad.exact_anchors[best_nb]
+        aid_best = str(anc_best["anchor_id"])
+        claimed_ids.add(aid_best)
+        hit["stitched_neighbor"] = {
+            "anchor_id": aid_best,
+            "text": str(anc_best.get("text") or ""),
+            "offset": int(best_nb - idx0),
+            "turn": int(anc_best.get("turn", 0)),
+            "meta": anc_best.get("meta") if isinstance(anc_best.get("meta"), dict) else {},
+        }
+    return out
+
+
 def _rerank_anchor_hits(
     reranker: Any,
     query: str,
@@ -1025,18 +1422,35 @@ def _rerank_anchor_hits(
     top_k: int,
     min_logit: float = -0.5,
     fuse_alpha: float = 0.25,
+    score_cache: dict[str, float] | None = None,
 ) -> list[dict[str, Any]]:
     """Stage-2 Cross-Encoder reranking + Stage-1/2 probability fusion."""
     if not hits or top_k <= 0:
         return []
-    docs = [str(h.get("text") or "") for h in hits]
-    logits = reranker.score(query, docs)
+    logits: list[float] = [0.0] * len(hits)
+    uncached_idx: list[int] = []
+    uncached_docs: list[str] = []
+    for i, h in enumerate(hits):
+        aid = str(h.get("anchor_id") or "")
+        if score_cache is not None and aid and aid in score_cache:
+            logits[i] = float(score_cache[aid])
+        else:
+            uncached_idx.append(i)
+            uncached_docs.append(str(h.get("text") or ""))
+    if uncached_docs:
+        new_logits = reranker.score(query, uncached_docs)
+        for i, lg in zip(uncached_idx, new_logits):
+            lg_f = float(lg)
+            logits[i] = lg_f
+            if score_cache is not None:
+                aid = str(hits[i].get("anchor_id") or "")
+                if aid:
+                    score_cache[aid] = lg_f
     scored: list[tuple[float, float, dict[str, Any]]] = []
-    for h, lg in zip(hits, logits):
-        lg_f = float(lg)
+    for h, lg_f in zip(hits, logits):
         if lg_f < float(min_logit):
             continue
-        prob = 1.0 / (1.0 + float(torch.exp(torch.tensor(-max(-20.0, min(20.0, lg_f)))).item()))
+        prob = 1.0 / (1.0 + math.exp(-max(-20.0, min(20.0, lg_f))))
         s1 = float(h.get("eff_score", h.get("score", 0.0)))
         fused = (1.0 - float(fuse_alpha)) * prob + float(fuse_alpha) * s1
         hc = dict(h)
@@ -2509,13 +2923,14 @@ class ContinuousModeController:
                         self._state["graduated_hashes_by_scope"] = gh_by_scope
                         self._save_state_locked()
 
-            # 2. Multi-Core Weighted Recall + Optional Stage-2 Cross-Encoder Reranking + Adaptive Margin Gating!
+            # 2. Multi-Core Weighted Recall + Zero-LLM 2-Hop Bridge + Chronological Neighbor Stitch + Stage-2 Reranking!
             enc_q = getattr(prim_sess.encoder, "encode_query_slots", None)
             q_key = (enc_q([user_text])[0][0] if callable(enc_q) else prim_sess.encoder.encode_slots([user_text])[0][0])
             candidates: list[tuple[float, float, str, float, dict[str, Any]]] = []
             max_avail = 0.0
             persona_lines: list[str] = []
             use_reranker = self.reranker is not None
+            core_rr_caches: dict[str, dict[str, float]] = {}
 
             for c in mounted:
                 cname = c["name"]
@@ -2529,7 +2944,7 @@ class ContinuousModeController:
                     else:
                         persona_lines.append(f"- [{cname}]: {pdir}")
 
-                stage1_k = max(15, cs.cfg.recall_top_k * 5) if use_reranker else cs.cfg.recall_top_k
+                stage1_k = max(15, cs.cfg.recall_top_k * 5) if use_reranker else max(cs.cfg.recall_top_k, 8)
                 stage1_min = max(0.0, cs.cfg.recall_min_cos - 0.15) if use_reranker else cs.cfg.recall_min_cos
                 rr = cs.pad.read(
                     q_key,
@@ -2538,11 +2953,32 @@ class ContinuousModeController:
                     exact_top_k=stage1_k,
                     exact_min_cos=stage1_min,
                     exact_margin=None,
-                    exact_min_secondary_cos=cs.cfg.recall_min_secondary_cos,
+                    exact_min_secondary_cos=(0.0 if use_reranker else cs.cfg.recall_min_secondary_cos),
                     exact_use_heat_weighting=cs.cfg.use_heat_weighting,
                 )
                 max_avail = max(max_avail, float(rr.availability) * min(1.0, cweight))
-                for hit in rr.exact_anchors:
+                core_hits = rr.exact_anchors
+                if core_hits and (cs.cfg.enable_two_hop_recall or (use_reranker and cs.cfg.enable_neighbor_expansion)):
+                    c_cache: dict[str, float] = {}
+                    core_hits = _expand_two_hop_and_neighbors(
+                        cs.pad,
+                        cs.encoder,
+                        q_key,
+                        user_text,
+                        core_hits,
+                        reranker=(self.reranker if use_reranker else None),
+                        enable_two_hop=cs.cfg.enable_two_hop_recall,
+                        bridge_terms_k=cs.cfg.two_hop_bridge_terms,
+                        hop2_top_k=cs.cfg.two_hop_candidate_k,
+                        hop2_min_cos=stage1_min,
+                        query_blend=cs.cfg.two_hop_query_blend,
+                        use_heat_weighting=cs.cfg.use_heat_weighting,
+                        enable_neighbor_expansion=(use_reranker and cs.cfg.enable_neighbor_expansion),
+                        rerank_score_cache=(c_cache if use_reranker else None),
+                    )
+                    if c_cache:
+                        core_rr_caches[cname] = c_cache
+                for hit in core_hits:
                     weighted_eff = float(hit["eff_score"]) * cweight
                     candidates.append((weighted_eff, float(hit["score"]), cname, cweight, hit))
 
@@ -2559,15 +2995,33 @@ class ContinuousModeController:
                     if tk not in seen_texts:
                         seen_texts.add(tk)
                         dedup_cands.append(tup)
-                    if len(dedup_cands) >= 20:
+                    if len(dedup_cands) >= 28:
                         break
-                rr_logits = self.reranker.score(user_text, [str(t[4]["text"]) for t in dedup_cands])
+                rr_logits: list[float] = [0.0] * len(dedup_cands)
+                uncached_pos: list[int] = []
+                uncached_docs: list[str] = []
+                for idx_c, (_, _, cname, _, hit) in enumerate(dedup_cands):
+                    aid = str(hit.get("anchor_id") or "")
+                    cached_lg = core_rr_caches.get(cname, {}).get(aid)
+                    if cached_lg is not None:
+                        rr_logits[idx_c] = float(cached_lg)
+                    else:
+                        uncached_pos.append(idx_c)
+                        uncached_docs.append(str(hit["text"]))
+                if uncached_docs:
+                    new_lgs = self.reranker.score(user_text, uncached_docs)
+                    for pos, lg in zip(uncached_pos, new_lgs):
+                        lg_f = float(lg)
+                        rr_logits[pos] = lg_f
+                        cname_p = dedup_cands[pos][2]
+                        aid_p = str(dedup_cands[pos][4].get("anchor_id") or "")
+                        if aid_p:
+                            core_rr_caches.setdefault(cname_p, {})[aid_p] = lg_f
                 rescored: list[tuple[float, float, str, float, dict[str, Any]]] = []
-                for (weff, rcos, cname, cweight, hit), lg in zip(dedup_cands, rr_logits):
-                    lg_f = float(lg)
+                for (weff, rcos, cname, cweight, hit), lg_f in zip(dedup_cands, rr_logits):
                     if lg_f < -0.5:
                         continue
-                    prob = 1.0 / (1.0 + float(torch.exp(torch.tensor(-max(-20.0, min(20.0, lg_f)))).item()))
+                    prob = 1.0 / (1.0 + math.exp(-max(-20.0, min(20.0, lg_f))))
                     fused = (0.75 * prob + 0.25 * min(1.0, weff)) * min(1.5, cweight)
                     hc = dict(hit)
                     hc["rerank_logit"] = round(lg_f, 4)
@@ -2597,28 +3051,63 @@ class ContinuousModeController:
                     if len(winners) >= max_k:
                         break
 
+            # Post-selection Chronological Neighbor Stitching on top surviving hits (same thread/session only!)
+            stitch_limit = max(0, int(prim_sess.cfg.stitch_top_neighbors))
+            if winners and stitch_limit > 0:
+                winner_by_core: dict[str, list[int]] = {}
+                for wi, (_, _, cname, _, _) in enumerate(winners):
+                    winner_by_core.setdefault(cname, []).append(wi)
+                stitched_by_core: dict[str, set[str]] = {}
+                stitched_count = 0
+                for wi in range(len(winners)):
+                    if stitched_count >= stitch_limit:
+                        break
+                    weff, rcos, cname, cweight, hit = winners[wi]
+                    cs = self._ensure_session_locked(cname)
+                    same_core_hits = [winners[j][4] for j in winner_by_core.get(cname, [])]
+                    pos_in_core = winner_by_core[cname].index(wi)
+                    ordered = [hit] + [h for idx_h, h in enumerate(same_core_hits) if idx_h != pos_in_core]
+                    stitched = _stitch_chronological_neighbors(
+                        cs.pad,
+                        q_key,
+                        user_text,
+                        ordered,
+                        reranker=(self.reranker if use_reranker else None),
+                        max_stitch_parents=1,
+                        rerank_score_cache=core_rr_caches.get(cname),
+                        exclude_anchor_ids=stitched_by_core.get(cname),
+                    )
+                    if stitched and stitched[0].get("stitched_neighbor"):
+                        stitched_by_core.setdefault(cname, set()).add(
+                            str(stitched[0]["stitched_neighbor"]["anchor_id"])
+                        )
+                        winners[wi] = (weff, rcos, cname, cweight, stitched[0])
+                        stitched_count += 1
+
             # Reheat winning memories in their own home cores!
             recalled_ids: list[str] = []
             reheated_cores: set[str] = set()
             mem_lines: list[str] = []
+            rendered_texts: set[str] = set()
             for _, _, cname, _, hit in winners:
                 cs = self._ensure_session_locked(cname)
                 aid = str(hit["anchor_id"])
-                for anc in cs.pad.exact_anchors:
-                    cs.pad._normalize_anchor_fields(anc)
-                    if anc["anchor_id"] == aid:
-                        anc["recall_count"] = int(anc.get("recall_count", 0)) + 1
-                        if anc.get("pinned"):
-                            anc["heat"] = 1.0
-                        else:
-                            anc["heat"] = min(1.0, float(anc.get("heat", 1.0)) + float(cs.pad.cfg.bank_reheat_boost))
-                        hit["heat"] = round(float(anc["heat"]), 4)
-                        reheated_cores.add(cname)
-                        break
+                updated_h = cs.pad.reheat_anchors([aid])
+                if aid in updated_h:
+                    hit["heat"] = updated_h[aid]
+                    reheated_cores.add(cname)
                 recalled_ids.append(f"{cname}:{aid}" if len(mounted) > 1 else aid)
                 htag = "pinned" if hit.get("pinned") else f"heat={hit['heat']:.2f}"
                 ctag = f"{cname}, {htag}" if (len(mounted) > 1 or cname != "default") else htag
+                rendered_texts.add(str(hit["text"]).strip().lower())
                 mem_lines.append(f"- ({ctag}) {hit['text']}")
+                nb = hit.get("stitched_neighbor")
+                if isinstance(nb, dict) and nb.get("text"):
+                    nb_key = str(nb["text"]).strip().lower()
+                    if nb_key not in rendered_texts:
+                        rendered_texts.add(nb_key)
+                        rel = "next turn" if int(nb.get("offset", 1)) > 0 else "prev turn"
+                        mem_lines.append(f"  ↳ ({rel}) {nb['text']}")
 
             block_parts: list[str] = []
             if persona_lines:

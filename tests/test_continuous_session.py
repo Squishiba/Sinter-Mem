@@ -980,6 +980,155 @@ def test_tool_round_sinter_memory_replay_and_epoch_reset_budget() -> None:
     print("[PASS] test_tool_round_sinter_memory_replay_and_epoch_reset_budget")
 
 
+def test_zero_llm_two_hop_bridge_and_chronological_neighbor_stitch() -> None:
+    """Verify Zero-LLM 2-Hop Bridge Expansion + Chronological Neighbor Stitching & Idle 0-FPR."""
+    torch.manual_seed(11)
+    emb = HashNgramEmbedder(dim=256)
+
+    # 1. Multi-hop 2-hop bridge discovery (query mentions Topic 1 -> Bridge Entity -> Answer in Turn B!)
+    sess_1hop = ContinuousSinterSession(
+        encoder=emb,
+        pad_config=PadConfig(num_slots=4, canonical_dim=256, max_banks=8),
+        session_config=ContinuousSessionConfig(
+            recall_top_k=3,
+            recall_min_cos=0.28,
+            recall_margin=0.35,
+            recall_min_secondary_cos=0.28,
+            enable_two_hop_recall=False,
+            enable_neighbor_expansion=False,
+            stitch_top_neighbors=0,
+        ),
+    )
+    sess_2hop = ContinuousSinterSession(
+        encoder=emb,
+        pad_config=PadConfig(num_slots=4, canonical_dim=256, max_banks=8),
+        session_config=ContinuousSessionConfig(
+            recall_top_k=3,
+            recall_min_cos=0.28,
+            recall_margin=0.35,
+            recall_min_secondary_cos=0.28,
+            enable_two_hop_recall=True,
+            enable_neighbor_expansion=True,
+            stitch_top_neighbors=2,
+        ),
+    )
+    facts = [
+        ("Alice consulted Dr. Zephyr Kestrel at Harbor Observatory.", {"session_id": "s1"}),
+        ("We ordered extra espresso beans for the break room.", {"session_id": "s2"}),
+        ("Dr. Zephyr Kestrel moved the calibration vaults to Bunker 4B.", {"session_id": "s3"}),
+        ("Quarterly payroll audit finishes next Monday.", {"session_id": "s4"}),
+    ]
+    for txt, meta in facts:
+        sess_1hop.remember(txt, meta=meta)
+        sess_2hop.remember(txt, meta=meta)
+
+    q_bridge = "Where did Alice's Harbor Observatory contact move the vaults?"
+    r_1 = sess_1hop.recall(q_bridge, reheat=False)
+    r_2 = sess_2hop.recall(q_bridge, reheat=False)
+    assert any("Harbor Observatory" in h["text"] for h in r_1.exact_anchors)
+    assert not any("Bunker 4B" in h["text"] for h in r_1.exact_anchors), "1-hop alone must miss bridge target"
+    assert any("Bunker 4B" in h["text"] for h in r_2.exact_anchors), (
+        f"2-hop bridge ('zephyr'/'kestrel') must surface Bunker 4B, got {[h['text'] for h in r_2.exact_anchors]}"
+    )
+
+    # 2. Chronological neighbor stitching (same-session follow-up without repeated keywords!)
+    sess_nb = ContinuousSinterSession(
+        encoder=emb,
+        pad_config=PadConfig(num_slots=4, canonical_dim=256, max_banks=8),
+        session_config=ContinuousSessionConfig(
+            recall_top_k=2,
+            recall_min_cos=0.22,
+            recall_margin=0.20,
+            recall_min_secondary_cos=0.35,
+            enable_two_hop_recall=True,
+            enable_neighbor_expansion=True,
+            stitch_top_neighbors=1,
+        ),
+    )
+    sess_nb.remember("We decided to migrate the billing cluster off Postgres 15.", meta={"session_id": "ops_1"})
+    sess_nb.remember("Confirmed: deploy version 16.4 on port 5433 by Friday.", meta={"session_id": "ops_1"})
+    sess_nb.remember("Unrelated next session: cat food delivery arrives Thursday.", meta={"session_id": "ops_2"})
+
+    r_nb = sess_nb.recall("What did we decide about migrating the billing cluster?", reheat=False)
+    assert r_nb.exact_anchors and "Postgres 15" in r_nb.exact_anchors[0]["text"]
+    stitched = r_nb.exact_anchors[0].get("stitched_neighbor")
+    assert isinstance(stitched, dict) and "16.4 on port 5433" in stitched["text"], (
+        f"Expected chronological follow-up stitched onto top hit, got {r_nb.exact_anchors[0]}"
+    )
+    assert stitched["offset"] == 1
+    assert all("cat food" not in h["text"] for h in r_nb.exact_anchors)
+    assert "cat food" not in stitched["text"]
+
+    # Standalone facts (no session_id and not graduated_turn) must NEVER be force-stitched together!
+    sess_facts = ContinuousSinterSession(
+        encoder=emb,
+        pad_config=PadConfig(num_slots=4, canonical_dim=256, max_banks=8),
+        session_config=ContinuousSessionConfig(recall_min_cos=0.22, stitch_top_neighbors=2),
+    )
+    sess_facts.remember("Kira Novak is allergic to peanuts.")
+    sess_facts.remember("User prefers dark mode and concise answers.")
+    r_sf = sess_facts.recall("Is Kira Novak allergic to peanuts?", reheat=False)
+    assert len(r_sf.exact_anchors) == 1
+    assert "stitched_neighbor" not in r_sf.exact_anchors[0]
+
+    # 3. Idle-turn zero-FPR guard (unrelated query returns [] even with 2-hop + stitch ON!)
+    r_idle = sess_2hop.recall("quantum chromodynamics gluon confinement lattice gauge", reheat=False)
+    assert r_idle.exact_anchors == [], f"Idle query must return 0 anchors, got {r_idle.exact_anchors}"
+
+    # 4. Proxy ContinuousModeController end-to-end: graduated turns stitch inline with '↳ (next turn)' & reranker idle guard!
+    with tempfile.TemporaryDirectory() as tmp:
+        class _TwoHopReranker:
+            name = "mock-two-hop-reranker"
+
+            def score(self, query: str, docs: list[str]) -> list[float]:
+                out = []
+                ql = query.lower()
+                for d in docs:
+                    dl = d.lower()
+                    if "quantum" in ql:
+                        out.append(-3.2)
+                    elif "apollo" in ql and ("apollo" in dl or "solaris" in dl):
+                        out.append(3.8 if "apollo" in dl else 2.6)
+                    elif "billing" in ql and "billing" in dl:
+                        out.append(3.5)
+                    elif "billing" in ql and "5433" in dl:
+                        out.append(1.1)
+                    else:
+                        out.append(-1.8)
+                return out
+
+        ctrl = ContinuousModeController(
+            pathlib.Path(tmp) / "pad",
+            encoder=emb,
+            reranker=_TwoHopReranker(),
+            default_enabled=True,
+            recent_window_turns=1,
+            trim_stride=1,
+        )
+        # Graduate 2 consecutive dialogue turns via proxy window so both have kind='graduated_turn'
+        p_grad = {
+            "messages": [
+                {"role": "user", "content": "We are migrating the billing database off old hardware."},
+                {"role": "assistant", "content": "Got it, what target version and port?"},
+                {"role": "user", "content": "Use version 16.4 on port 5433."},
+                {"role": "assistant", "content": "Locked in 16.4 on port 5433."},
+                {"role": "user", "content": "Recent unrelated check."},
+                {"role": "assistant", "content": "All green."},
+                {"role": "user", "content": "Remind me about the billing database migration."},
+            ]
+        }
+        aug = ctrl.augment_proxy_turn(p_grad, "Remind me about the billing database migration.", scope="global")
+        assert aug["active"] is True
+        assert "billing database" in aug["block"]
+        assert "5433" in aug["block"], f"Expected neighbor turn with port 5433 in recall block:\n{aug['block']}"
+
+        # Idle turn through reranker returns empty recall block (0 FPR)
+        p_idle = {"messages": [{"role": "user", "content": "Explain quantum chromodynamics."}]}
+        aug_idle = ctrl.augment_proxy_turn(p_idle, "Explain quantum chromodynamics.", scope="global")
+        assert aug_idle["recalled_ids"] == [] and aug_idle["block"] == ""
+    print("[PASS] test_zero_llm_two_hop_bridge_and_chronological_neighbor_stitch")
+
+
 if __name__ == "__main__":
     test_continuous_fade_reheat_core_and_supersession()
     test_adaptive_margin_prevents_entity_bleed()
@@ -991,4 +1140,5 @@ if __name__ == "__main__":
     test_tool_continuation_rounds_keep_identical_trimmed_prefix()
     test_compact_disk_footprint_pruning_and_legacy_migration()
     test_tool_round_sinter_memory_replay_and_epoch_reset_budget()
+    test_zero_llm_two_hop_bridge_and_chronological_neighbor_stitch()
     print("\nALL_CONTINUOUS_SESSION_CPU_TESTS_PASSED")
