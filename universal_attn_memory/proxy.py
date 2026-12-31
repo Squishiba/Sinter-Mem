@@ -11,7 +11,9 @@ Usage:
 from __future__ import annotations
 
 import argparse
+from collections import OrderedDict
 from dataclasses import dataclass
+import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import math
@@ -33,7 +35,12 @@ from .continuous_session import (
     parse_continuous_command,
 )
 from .lifecycle import MemoryLifecycleManager
-from .semantic_router import HashNgramEmbedder, SemanticSidecarRouter, build_default_embedder
+from .semantic_router import (
+    HashNgramEmbedder,
+    SemanticSidecarRouter,
+    build_default_embedder,
+    build_optional_reranker,
+)
 from .skills import SKILL_SENSITIVITY_PRESETS, SkillEntry, SkillRouter
 from .state_snapshot import fingerprint_from_model_name
 from .store import SQLiteLessonStore, StoredLesson
@@ -315,11 +322,80 @@ def _inject_context_block(
         payload["prompt"] = f"{block}\n\n{payload['prompt']}"
 
 
+def _is_anthropic_tool_result_user_msg(msg: dict[str, Any]) -> bool:
+    """True when a ``role=user`` message carries only Anthropic ``tool_result`` blocks."""
+    if not isinstance(msg, dict) or str(msg.get("role", "")).lower() != "user":
+        return False
+    content = msg.get("content")
+    if not isinstance(content, list) or not content:
+        return False
+    has_tool_res = any(isinstance(b, dict) and b.get("type") == "tool_result" for b in content)
+    has_user_text = any(
+        isinstance(b, dict) and b.get("type") in ("text", "input_text") and str(b.get("text", "")).strip()
+        for b in content
+    )
+    return has_tool_res and not has_user_text
+
+
+def _latest_human_turn_fingerprint(
+    payload: dict[str, Any],
+    *,
+    scope: str,
+    is_responses: bool = False,
+) -> str:
+    """Deterministic fingerprint of the latest human user turn (shared across tool rounds 1..N)."""
+    txt = ""
+    if is_responses:
+        inp = payload.get("input")
+        if isinstance(inp, str):
+            txt = inp.strip()
+        elif isinstance(inp, list):
+            for item in reversed(inp):
+                if isinstance(item, dict) and str(item.get("role", "")).lower() == "user":
+                    c = item.get("content", "")
+                    if isinstance(c, str):
+                        txt = c.strip()
+                    elif isinstance(c, list):
+                        txt = "\n".join(
+                            str(b.get("text") or "")
+                            for b in c
+                            if isinstance(b, dict) and b.get("type") in ("text", "input_text")
+                        ).strip()
+                    if txt:
+                        break
+    else:
+        messages = payload.get("messages")
+        if isinstance(messages, list):
+            for msg in reversed(messages):
+                if not isinstance(msg, dict) or str(msg.get("role", "")).lower() != "user":
+                    continue
+                if _is_anthropic_tool_result_user_msg(msg):
+                    continue
+                c = msg.get("content", "")
+                if isinstance(c, str):
+                    txt = c.strip()
+                elif isinstance(c, list):
+                    txt = "\n".join(
+                        str(b.get("text") or "")
+                        for b in c
+                        if isinstance(b, dict) and b.get("type") in ("text", "input_text")
+                    ).strip()
+                if txt:
+                    break
+    if not txt:
+        return ""
+    txt = re.sub(r"<sinter_memory>.*?</sinter_memory>", "", txt, flags=re.DOTALL).strip()
+    if not txt:
+        return ""
+    return hashlib.sha256(f"{scope}:{txt}".encode("utf-8")).hexdigest()[:24]
+
+
 def _inject_tail_user_block(payload: dict[str, Any], block: str, *, is_responses: bool = False) -> None:
-    """Append dynamic turn-scoped memories to the latest user turn (prompt-cache safe).
+    """Append dynamic turn-scoped memories to the latest human user turn (prompt-cache safe).
 
     Leaves the system prompt and all earlier conversation turns byte-for-byte
-    identical so Anthropic/OpenAI/Gemini prefix prompt caching stays 100% hot.
+    identical so Anthropic/OpenAI/Gemini/vLLM prefix prompt caching stays 100% hot,
+    including across multi-round tool continuations when replaying the same turn block.
     """
     if not block:
         return
@@ -352,6 +428,8 @@ def _inject_tail_user_block(payload: dict[str, Any], block: str, *, is_responses
         for idx in range(len(new_msgs) - 1, -1, -1):
             msg = new_msgs[idx]
             if isinstance(msg, dict) and str(msg.get("role", "")).lower() == "user":
+                if _is_anthropic_tool_result_user_msg(msg):
+                    continue
                 orig = msg.get("content", "")
                 if isinstance(orig, list):
                     new_msgs[idx] = {**msg, "content": list(orig) + [{"type": "text", "text": f"\n\n{wrapped}"}]}
@@ -393,6 +471,7 @@ class SinterProxyConfig:
     router_mode: str = "keyword"  # "keyword" | "semantic"
     embed_model: str = ""
     embed_local_only: bool = False
+    reranker_model: str = ""
     hosted_mode: bool = False
     upstream_api_key_env: str = ""
     # Continuous Mode (Stage 3: opt-in per-scope gradual fade + MoE weight-pad)
@@ -400,6 +479,8 @@ class SinterProxyConfig:
     continuous_default_enabled: bool = False
     continuous_recent_window: int = 12
     continuous_trim_stride: int = 6
+    continuous_max_window_tokens: int = 0
+    continuous_min_keep_turns: int = 2
 
 
 class SinterOpenAIProxy:
@@ -482,13 +563,23 @@ class SinterOpenAIProxy:
             if self.semantic_router is not None
             else HashNgramEmbedder(dim=384)
         )
+        reranker_spec = str(config.reranker_model or os.environ.get("SINTER_RERANKER_MODEL", "")).strip()
+        self.reranker = build_optional_reranker(
+            reranker_spec,
+            local_files_only=config.embed_local_only,
+        )
         self.continuous = ContinuousModeController(
             cont_dir,
             encoder=cont_embedder,
             default_enabled=config.continuous_default_enabled,
             recent_window_turns=config.continuous_recent_window,
             trim_stride=config.continuous_trim_stride,
+            max_window_tokens=config.continuous_max_window_tokens,
+            min_keep_turns=config.continuous_min_keep_turns,
+            reranker=self.reranker,
         )
+        # Bounded LRU cache for byte-exact tool-round <sinter_memory> replay (Rounds 1..N cache hit!)
+        self._turn_replay_cache: OrderedDict[str, tuple[str, list[str]]] = OrderedDict()
 
     def close(self) -> None:
         for th in list(self._auto_mint_threads):
@@ -890,6 +981,40 @@ class SinterOpenAIProxy:
             if (not is_tool_cont) and cont_meta.get("block"):
                 dynamic_blocks.append(str(cont_meta["block"]))
 
+        # Tool-round <sinter_memory> replay: cache Round-1's exact dynamic tail block per
+        # (scope, human_user_turn) and re-attach it identically on tool-continuation rounds
+        # (Rounds 2..N) so upstream KV prefix caches stay 100% byte-for-byte hot AND the
+        # model retains its recalled memories throughout the entire tool-calling loop!
+        tool_replayed = False
+        turn_fp = (
+            _latest_human_turn_fingerprint(out_payload, scope=project_id, is_responses=is_responses)
+            if eff_inj_mode == "cache_safe"
+            else ""
+        )
+        if eff_inj_mode == "cache_safe" and turn_fp:
+            with self._lock:
+                if is_tool_cont:
+                    cached_replay = self._turn_replay_cache.get(turn_fp)
+                    if cached_replay is not None:
+                        self._turn_replay_cache.move_to_end(turn_fp)
+                        cached_block, cached_rec_ids = cached_replay
+                        if cached_block:
+                            dynamic_blocks.append(cached_block)
+                            tool_replayed = True
+                        if cached_rec_ids and not cont_meta.get("recalled_ids"):
+                            cont_meta["recalled_ids"] = list(cached_rec_ids)
+                else:
+                    if dynamic_blocks:
+                        self._turn_replay_cache[turn_fp] = (
+                            "\n\n".join(dynamic_blocks),
+                            list(cont_meta.get("recalled_ids") or []),
+                        )
+                        self._turn_replay_cache.move_to_end(turn_fp)
+                        while len(self._turn_replay_cache) > 256:
+                            self._turn_replay_cache.popitem(last=False)
+                    else:
+                        self._turn_replay_cache.pop(turn_fp, None)
+
         if eff_inj_mode == "cache_safe":
             if pinned_blocks:
                 _inject_context_block(out_payload, "\n\n".join(pinned_blocks), is_anthropic=is_anthropic, is_responses=is_responses)
@@ -933,6 +1058,8 @@ class SinterOpenAIProxy:
             diag_headers["X-Sinter-Continuous-Trimmed"] = str(cont_meta["trimmed"])
         if is_tool_cont:
             diag_headers["X-Sinter-Skipped"] = "tool_continuation"
+            if tool_replayed:
+                diag_headers["X-Sinter-Tool-Replay"] = "1"
         if user_session is not None:
             diag_headers["X-Sinter-User"] = user_session.user_id
         return out_payload, diag_headers
@@ -1194,6 +1321,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--router", choices=("keyword", "semantic"), default="keyword", help="Routing engine: keyword (default) or semantic (local CPU embedder)")
     p.add_argument("--embed-model", default="", help="Local path or HuggingFace ID for semantic router (default: cached all-MiniLM-L6-v2 with hash fallback)")
     p.add_argument("--embed-local-only", action="store_true", help="Never contact HuggingFace Hub when loading the semantic embedder")
+    p.add_argument("--reranker-model", default="", help="Optional Stage-2 Cross-Encoder reranker path or HF ID for Continuous Mode recall")
+    p.add_argument("--continuous-max-window-tokens", type=int, default=0, help="Enable token-budget Epoch Reset when > 0 (e.g. 20000 caps heavy tool-turn spikes while preserving KV prefix cache)")
+    p.add_argument("--continuous-min-keep-turns", type=int, default=2, help="Recent completed turns kept across a token-budget Epoch Reset (default: 2)")
     p.add_argument("--injection-mode", choices=("system", "cache_safe"), default="system", help="system (legacy) or cache_safe (pinned->system prefix, dynamic->latest user turn)")
     p.add_argument("--upstream-api-key-env", default="", help="Environment variable holding upstream API key (e.g. ANTHROPIC_API_KEY or OPENAI_API_KEY)")
     p.add_argument("--no-vllm-xargs", action="store_true", help="Disable vllm_xargs.attn_memory injection")
@@ -1229,8 +1359,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         router_mode=args.router,
         embed_model=args.embed_model,
         embed_local_only=bool(args.embed_local_only),
+        reranker_model=args.reranker_model,
         hosted_mode=bool(args.hosted),
         upstream_api_key_env=args.upstream_api_key_env,
+        continuous_max_window_tokens=int(args.continuous_max_window_tokens),
+        continuous_min_keep_turns=int(args.continuous_min_keep_turns),
     )
     server, proxy = create_proxy_server(cfg, host=args.host, port=args.port)
     print(

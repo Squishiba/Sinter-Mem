@@ -155,6 +155,7 @@ class GatewayConfig:
     router_mode: str = "semantic"  # "semantic" | "keyword"
     embed_model: str = ""
     embed_local_only: bool = False
+    reranker_model: str = ""
     injection_mode: str = "cache_safe"  # "cache_safe" | "system"
     enable_ui: bool = True
     ui_default_tab: str = "db"
@@ -164,6 +165,8 @@ class GatewayConfig:
     continuous_enabled: bool = False
     continuous_recent_window: int = 12
     continuous_trim_stride: int = 6
+    continuous_max_window_tokens: int = 0
+    continuous_min_keep_turns: int = 2
     backends: list[BackendSpec] = field(default_factory=list)
 
 
@@ -264,6 +267,7 @@ def load_gateway_config(path: str | pathlib.Path) -> GatewayConfig:
         router_mode=str(gw.get("router", gw.get("router_mode", "semantic"))),
         embed_model=str(gw.get("embed_model", "")),
         embed_local_only=bool(gw.get("embed_local_only", False)),
+        reranker_model=str(gw.get("reranker_model", "")),
         injection_mode=str(gw.get("injection_mode", "cache_safe")),
         enable_ui=bool(gw.get("enable_ui", True)),
         ui_default_tab=str(gw.get("ui_default_tab", "db")),
@@ -273,6 +277,8 @@ def load_gateway_config(path: str | pathlib.Path) -> GatewayConfig:
         continuous_enabled=bool(gw.get("continuous_enabled", False)),
         continuous_recent_window=int(gw.get("continuous_recent_window", 12)),
         continuous_trim_stride=int(gw.get("continuous_trim_stride", 6)),
+        continuous_max_window_tokens=int(gw.get("continuous_max_window_tokens", 0)),
+        continuous_min_keep_turns=int(gw.get("continuous_min_keep_turns", 2)),
         backends=backends,
     )
 
@@ -816,10 +822,14 @@ class SinterGateway:
             idle_timeout_s=config.idle_timeout_s,
             injection_mode=config.injection_mode,
             router_mode=("semantic" if self.semantic_router is not None else "keyword"),
+            embed_local_only=config.embed_local_only,
+            reranker_model=config.reranker_model,
             continuous_pad_dir=config.continuous_pad_dir,
             continuous_default_enabled=config.continuous_enabled,
             continuous_recent_window=config.continuous_recent_window,
             continuous_trim_stride=config.continuous_trim_stride,
+            continuous_max_window_tokens=config.continuous_max_window_tokens,
+            continuous_min_keep_turns=config.continuous_min_keep_turns,
         )
         self.proxy = SinterOpenAIProxy(px_cfg, semantic_router=self.semantic_router)
 

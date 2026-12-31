@@ -596,6 +596,14 @@ def test_explicit_entity_scoping_and_zero_sibling_drift() -> None:
     s_small = router.route_lessons("Who owns BBC One?", pool_small).scores["ENT-BBC"].score
     s_large = router.route_lessons("Who owns BBC One?", pool_large).scores["ENT-BBC"].score
     assert abs(s_small - s_large) == 0.0, f"Sibling drift detected: {s_small} vs {s_large}"
+
+    # Verify auto pooling & query prefix detection for MiniLM / BGE / Qwen3-Embedding
+    from universal_attn_memory.semantic_router import _detect_embedder_pooling_and_prefix, build_optional_reranker
+    assert _detect_embedder_pooling_and_prefix("sentence-transformers/all-MiniLM-L6-v2") == ("mean", "")
+    pool_bge, pref_bge = _detect_embedder_pooling_and_prefix("BAAI/bge-large-en-v1.5")
+    assert pool_bge == "cls" and "searching relevant passages" in pref_bge
+    assert _detect_embedder_pooling_and_prefix("Qwen/Qwen3-Embedding-0.6B") == ("last", "")
+    assert build_optional_reranker("") is None and build_optional_reranker("off") is None
     print("[PASS] test_explicit_entity_scoping_and_zero_sibling_drift")
 
 

@@ -450,6 +450,23 @@ class EmbedderPadAdapter:
     def encode(self, texts: Sequence[str]) -> np.ndarray:
         return self.embedder.encode(texts)
 
+    def encode_queries(self, texts: Sequence[str]) -> np.ndarray:
+        if hasattr(self.embedder, "encode_queries") and callable(self.embedder.encode_queries):
+            return self.embedder.encode_queries(texts)
+        return self.embedder.encode(texts)
+
+    def encode_query_slots(self, texts: Sequence[str]) -> torch.Tensor:
+        if hasattr(self.embedder, "encode_queries") and callable(self.embedder.encode_queries):
+            items = list(texts)
+            if not items:
+                return torch.zeros((0, self.num_slots, self.dim), dtype=torch.float32)
+            keys = torch.from_numpy(np.asarray(self.embedder.encode_queries(items), dtype=np.float32))
+            keys = F.normalize(keys, p=2, dim=-1, eps=1e-6)
+            out = torch.zeros((len(items), self.num_slots, self.dim), dtype=torch.float32)
+            out[:, :, :] = keys.unsqueeze(1)
+            return out
+        return self.encode_slots(texts)
+
     def encode_slots(self, texts: Sequence[str]) -> torch.Tensor:
         if hasattr(self.embedder, "encode_slots") and callable(self.embedder.encode_slots):
             return self.embedder.encode_slots(texts)

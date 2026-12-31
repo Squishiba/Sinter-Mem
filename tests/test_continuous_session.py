@@ -849,6 +849,137 @@ def test_compact_disk_footprint_pruning_and_legacy_migration() -> None:
         )
 
 
+def test_tool_round_sinter_memory_replay_and_epoch_reset_budget() -> None:
+    """Verify:
+    1. Tool-round <sinter_memory> replay keeps Round 1 and Round 2..N 100% byte-for-byte
+       identical up through the latest human user turn (OpenAI & Anthropic).
+    2. Token-budget Epoch Reset (max_window_tokens + min_keep_turns) grows with 0 trims
+       until budget is crossed, resets cleanly to min_keep_turns, and stays prefix-locked
+       across every subsequent turn in the new epoch AND across tool continuations.
+    3. Optional Stage-2 Cross-Encoder reranker reranks Stage-1 hits and filters idle negatives.
+    """
+    from universal_attn_memory.proxy import SinterOpenAIProxy, SinterProxyConfig
+
+    with tempfile.TemporaryDirectory() as tmp:
+        emb = HashNgramEmbedder(dim=384)
+        db_p = str(pathlib.Path(tmp) / "sinter.db")
+        pad_p = str(pathlib.Path(tmp) / "pad")
+
+        class _MockReranker:
+            name = "mock-reranker"
+
+            def score(self, query: str, docs: list[str]) -> list[float]:
+                out = []
+                for d in docs:
+                    if "silver-pine" in d.lower() and "redis" in query.lower():
+                        out.append(4.5)
+                    elif "quantum" in query.lower():
+                        out.append(-3.5)
+                    else:
+                        out.append(-1.2)
+                return out
+
+        cfg = SinterProxyConfig(
+            upstream_url="http://127.0.0.1:9",
+            db_path=db_p,
+            injection_mode="cache_safe",
+            router_mode="keyword",
+            continuous_pad_dir=pad_p,
+            continuous_default_enabled=True,
+            continuous_max_window_tokens=600,
+            continuous_min_keep_turns=2,
+        )
+        proxy = SinterOpenAIProxy(cfg)
+        proxy.continuous.encoder = emb
+        proxy.continuous.reranker = _MockReranker()
+        try:
+            # Seed a lived memory so Round 1 injects <sinter_memory>
+            proxy.continuous.execute_command("remember Staging Redis cluster codename is SILVER-PINE on port 6380.")
+
+            # --- 1. Tool-round <sinter_memory> replay (OpenAI & Anthropic) ---
+            r1_msgs = [
+                {"role": "system", "content": "You are a helpful ops agent."},
+                {"role": "user", "content": "Check the staging Redis cluster codename and ping it."},
+            ]
+            out1, h1 = proxy.prepare_request({"model": "m", "messages": list(r1_msgs)}, {}, api_format="openai")
+            assert "<sinter_memory>" in out1["messages"][-1]["content"]
+            assert "SILVER-PINE" in out1["messages"][-1]["content"]
+
+            r2_msgs = list(r1_msgs) + [
+                {"role": "assistant", "content": "", "tool_calls": [{"id": "t1", "type": "function", "function": {"name": "ping", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": "t1", "content": "PONG"},
+            ]
+            out2, h2 = proxy.prepare_request({"model": "m", "messages": r2_msgs}, {}, api_format="openai")
+            assert h2.get("X-Sinter-Tool-Replay") == "1"
+            # ENTIRE Round 1 message list (including User_N + <sinter_memory>) is a byte-exact prefix of Round 2!
+            assert out2["messages"][: len(out1["messages"])] == out1["messages"], (
+                f"OpenAI Round 2 prefix diverged from Round 1!\nR1={out1['messages']}\nR2={out2['messages'][:len(out1['messages'])]}"
+            )
+
+            # Anthropic tool_result user message must NOT receive <sinter_memory>; human user turn gets exact replay!
+            anth1 = [{"role": "user", "content": [{"type": "text", "text": "Check the staging Redis cluster codename."}]}]
+            ao1, ah1 = proxy.prepare_request({"model": "claude-x", "messages": list(anth1)}, {}, api_format="anthropic")
+            assert any("SILVER-PINE" in str(b.get("text", "")) for b in ao1["messages"][0]["content"])
+            anth2 = list(anth1) + [
+                {"role": "assistant", "content": [{"type": "tool_use", "id": "u1", "name": "ping", "input": {}}]},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "u1", "content": "PONG"}]},
+            ]
+            ao2, ah2 = proxy.prepare_request({"model": "claude-x", "messages": anth2}, {}, api_format="anthropic")
+            assert ah2.get("X-Sinter-Tool-Replay") == "1"
+            assert ao2["messages"][: len(ao1["messages"])] == ao1["messages"], "Anthropic Round 2 prefix diverged!"
+
+            # Idle query (negative reranker logit) -> 0 memories recalled, no replay!
+            idle_out, _ = proxy.prepare_request(
+                {"model": "m", "messages": [{"role": "user", "content": "Explain quantum chromodynamics."}]},
+                {},
+                api_format="openai",
+            )
+            assert "<sinter_memory>" not in idle_out["messages"][-1]["content"]
+
+            # --- 2. Token-budget Epoch Reset stability ---
+            # Each completed turn is ~180 tokens (~720 chars); budget=600 allows 3 turns, resets on 4th keeping 2!
+            filler = "x" * 340
+            hist: list[dict[str, Any]] = [{"role": "system", "content": "World Laws."}]
+            trimmed_seq: list[int] = []
+            first_kept_contents: list[str] = []
+            for t_idx in range(1, 9):
+                req_msgs = list(hist) + [{"role": "user", "content": f"Turn {t_idx} status: {filler}"}]
+                out_t, ht = proxy.prepare_request({"model": "m", "messages": req_msgs}, {}, api_format="openai")
+                trimmed_seq.append(int(ht.get("X-Sinter-Continuous-Trimmed", "0")))
+                # First non-system user message after trim
+                first_u = next(m["content"] for m in out_t["messages"] if m["role"] == "user")
+                first_kept_contents.append(first_u[:12])
+                # Verify tool continuation on the same turn trims IDENTICALLY
+                tc_msgs = list(req_msgs) + [
+                    {"role": "assistant", "content": "", "tool_calls": [{"id": f"c{t_idx}", "type": "function", "function": {"name": "act", "arguments": "{}"}}]},
+                    {"role": "tool", "tool_call_id": f"c{t_idx}", "content": "ok"},
+                ]
+                out_tc, htc = proxy.prepare_request({"model": "m", "messages": tc_msgs}, {}, api_format="openai")
+                assert int(htc.get("X-Sinter-Continuous-Trimmed", "0")) == trimmed_seq[-1]
+                assert out_tc["messages"][: len(out_t["messages"])] == out_t["messages"]
+                # Append completed turn to history
+                hist.append({"role": "user", "content": f"Turn {t_idx} status: {filler}"})
+                hist.append({"role": "assistant", "content": f"Turn {t_idx} reply: {filler}"})
+
+            # Must have 0 trims early, then trigger an epoch reset, then HOLD the same epoch start on the next turn!
+            assert trimmed_seq[0] == 0 and trimmed_seq[1] == 0, f"Should not trim before budget: {trimmed_seq}"
+            first_reset_i = next(i for i, v in enumerate(trimmed_seq) if v > 0)
+            assert trimmed_seq[first_reset_i + 1] == trimmed_seq[first_reset_i], (
+                f"Epoch start MUST stay prefix-locked on the turn after reset! seq={trimmed_seq}"
+            )
+            assert first_kept_contents[first_reset_i + 1] == first_kept_contents[first_reset_i]
+
+            # --- 3. /continuous budget command ---
+            bres = proxy.continuous.execute_command("budget 24000 3", scope="mind_1")
+            assert bres["ok"] and bres["status"]["max_window_tokens"] == 24000 and bres["status"]["min_keep_turns"] == 3
+            assert proxy.continuous.status_dict(scope="mind_2")["max_window_tokens"] == 600  # scope isolated!
+            boff = proxy.continuous.execute_command("budget off", scope="mind_1")
+            assert boff["ok"] and boff["status"]["max_window_tokens"] == 0
+        finally:
+            proxy.close()
+    print("[PASS] test_tool_round_sinter_memory_replay_and_epoch_reset_budget")
+
+
 if __name__ == "__main__":
     test_continuous_fade_reheat_core_and_supersession()
     test_adaptive_margin_prevents_entity_bleed()
@@ -859,4 +990,5 @@ if __name__ == "__main__":
     test_persona_cores_stacking_mixing_cloning_and_isolation()
     test_tool_continuation_rounds_keep_identical_trimmed_prefix()
     test_compact_disk_footprint_pruning_and_legacy_migration()
+    test_tool_round_sinter_memory_replay_and_epoch_reset_budget()
     print("\nALL_CONTINUOUS_SESSION_CPU_TESTS_PASSED")

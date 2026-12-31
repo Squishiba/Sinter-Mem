@@ -39,15 +39,75 @@ from torch.nn import functional as F
 
 from .canonical_bridge import CanonicalSpec, VersionedPadCheckpointStore
 
-_PAD_TOK_RE = re.compile(r"[a-z0-9][a-z0-9_\-]{1,}")
+_PAD_TOK_RE = re.compile(r"[a-z0-9]+")
+_PAD_PREFIX_RE = re.compile(r"^(\[[^\]]+\]\s*)?([A-Z][A-Za-z0-9_-]{1,24}:\s*)")
+_PAD_SENT_SPLIT_RE = re.compile(r"(?<=[.!?])\s+|\n+")
 _PAD_STOPWORDS: frozenset[str] = frozenset({
-    "the", "and", "for", "that", "this", "with", "from", "have", "has", "had",
-    "was", "were", "are", "been", "being", "what", "when", "where", "who",
-    "why", "how", "which", "did", "does", "do", "can", "could", "would",
-    "should", "will", "about", "into", "your", "their", "they", "them", "she",
-    "her", "his", "him", "you", "our", "not", "but", "all", "any", "some",
-    "just", "very", "also", "then", "than", "there", "here", "one", "two",
+    "a", "an", "the", "is", "are", "was", "were", "be", "been", "being",
+    "to", "of", "in", "on", "for", "with", "and", "or", "not", "no",
+    "it", "its", "this", "that", "these", "those", "from", "by", "at",
+    "as", "into", "if", "then", "than", "so", "but", "what", "when",
+    "where", "who", "why", "how", "which", "do", "does", "did", "can",
+    "could", "should", "would", "will", "have", "has", "had", "i", "you",
+    "he", "she", "we", "they", "me", "my", "your", "his", "her", "him",
+    "our", "their", "them", "am", "im", "ive", "just", "really", "very",
+    "also", "too", "like", "about", "out", "up", "all", "some", "any",
+    "there", "here", "one", "two",
 })
+
+
+def _pad_stem(tok: str) -> str:
+    """Lightweight pure-Python stemmer so 'researching'=='research', 'camped'=='camping'."""
+    if len(tok) > 5 and tok.endswith("ing"):
+        b = tok[:-3]
+        if len(b) >= 3 and b[-1] == b[-2]:
+            b = b[:-1]
+        return b
+    if len(tok) > 4 and tok.endswith("ied"):
+        return tok[:-3] + "y"
+    if len(tok) > 4 and tok.endswith("ed"):
+        b = tok[:-2]
+        if len(b) >= 3 and b[-1] == b[-2]:
+            b = b[:-1]
+        return b
+    if len(tok) > 4 and tok.endswith("es") and not tok.endswith("ses"):
+        return tok[:-2]
+    if len(tok) > 3 and tok.endswith("s") and not tok.endswith("ss"):
+        return tok[:-1]
+    return tok
+
+
+def _pad_tokenize(text: str) -> list[str]:
+    return [_pad_stem(t) for t in _PAD_TOK_RE.findall(text.lower()) if len(t) >= 2 and t not in _PAD_STOPWORDS]
+
+
+def split_memory_sentences(text: str, max_sentences: int = 6) -> list[str]:
+    """Split multi-sentence episodic text into speaker-bound sub-sentences for undiluted indexing.
+
+    Returns an empty list when the text is already a single concise sentence so short facts
+    incur zero extra storage or encoding overhead.
+    """
+    raw = (text or "").strip()
+    if not raw:
+        return []
+    m = _PAD_PREFIX_RE.match(raw)
+    body = raw[m.end() :].strip() if m else raw
+    parts = [p.strip() for p in _PAD_SENT_SPLIT_RE.split(body) if p.strip()]
+    if len(parts) <= 1:
+        return []
+    merged: list[str] = []
+    for p in parts:
+        if merged and (len(p) < 25 or len(merged[-1]) < 25):
+            merged[-1] = merged[-1] + " " + p
+        else:
+            merged.append(p)
+    if len(merged) <= 1:
+        return []
+    spk = m.group(2).strip() if (m and m.group(2)) else ""
+    out: list[str] = []
+    for s in merged[: max(2, int(max_sentences))]:
+        out.append(f"{spk} {s}".strip() if spk else s)
+    return out
 
 
 @dataclass
@@ -80,7 +140,7 @@ class PadConfig:
     gain_min_bias: float = -6.0
     # Continuous anchor dynamics (smooth fade, reconsolidation, spaced-repetition core promotion)
     anchor_heat_floor: float = 0.02
-    anchor_supersede_cos: float = 0.88
+    anchor_supersede_cos: float = 0.95
     consolidate_recall_threshold: int = 3
 
     def to_dict(self) -> dict[str, Any]:
@@ -331,6 +391,7 @@ class PersistentMoEWeightPad(nn.Module):
         *,
         exact_fact_text: str | None = None,
         exact_fact_meta: dict[str, Any] | None = None,
+        sub_key_vecs: torch.Tensor | None = None,
         anchor_id: str | None = None,
         pinned: bool = False,
         initial_heat: float = 1.0,
@@ -412,6 +473,13 @@ class PersistentMoEWeightPad(nn.Module):
             best_anc = None
             best_anc_cos = -1.0
             k_cpu = k.cpu()
+            sub_k_cpu: torch.Tensor | None = None
+            if sub_key_vecs is not None and sub_key_vecs.numel() > 0:
+                sk_t = sub_key_vecs.detach().float().cpu()
+                if sk_t.ndim == 1:
+                    sk_t = sk_t.unsqueeze(0)
+                if sk_t.shape[-1] == self.cfg.canonical_dim:
+                    sub_k_cpu = F.normalize(sk_t, p=2, dim=-1, eps=1e-6)
             for anc in self.exact_anchors:
                 self._normalize_anchor_fields(anc)
                 if anchor_id and anc["anchor_id"] == anchor_id:
@@ -431,6 +499,7 @@ class PersistentMoEWeightPad(nn.Module):
                     best_anc["superseded_history"] = hist[-16:]
                 best_anc["text"] = exact_fact_text
                 best_anc["key_vec"] = k_cpu
+                best_anc["sub_key_vecs"] = sub_k_cpu
                 best_anc["turn"] = turn
                 best_anc["bank_id"] = chosen_id
                 best_anc["heat"] = max(float(best_anc.get("heat", 0.0)), eff_heat)
@@ -452,6 +521,7 @@ class PersistentMoEWeightPad(nn.Module):
                         "anchor_id": aid,
                         "text": exact_fact_text,
                         "key_vec": k_cpu,
+                        "sub_key_vecs": sub_k_cpu,
                         "turn": turn,
                         "created_turn": turn,
                         "bank_id": chosen_id,
@@ -489,7 +559,8 @@ class PersistentMoEWeightPad(nn.Module):
         exact_margin: float | None = None,
         exact_min_secondary_cos: float = 0.55,
         exact_use_heat_weighting: bool = False,
-        exact_lexical_weight: float = 0.28,
+        exact_lexical_weight: float = 0.30,
+        exact_rrf_weight: float = 0.35,
     ) -> PadReadResult:
         """Read continuous lived state from W_fast + Top-k MoE banks + W_slow + Exact anchors."""
         device = self.W_fast.device
@@ -537,44 +608,101 @@ class PersistentMoEWeightPad(nn.Module):
             frac = min(1.0, (avail - self.cfg.min_recall_cos) / max(1.0 - self.cfg.min_recall_cos, 1e-6))
             gain_bias = self.cfg.gain_min_bias + frac * (self.cfg.gain_active_bias - self.cfg.gain_min_bias)
 
-        # 4. Dual-Mode Exact Anchor lookup (continuous heat + optional IDF rare-token hybrid + adaptive margin!)
+        # 4. Dual-Mode Exact Anchor lookup (sentence-level sub-keys + stemmed BM25 + Dense RRF + adaptive margin!)
         exact_hits: list[dict[str, Any]] = []
         if self.exact_anchors and exact_top_k > 0:
             k_cpu = k.cpu()
-            q_toks: set[str] = set()
-            anchor_toks_list: list[set[str]] = []
-            idf_map: dict[str, float] = {}
+            n_anc = len(self.exact_anchors)
+            dense_scores: list[float] = []
+            for anc in self.exact_anchors:
+                self._normalize_anchor_fields(anc)
+                whole_cos = float(torch.dot(anc["key_vec"], k_cpu).item())
+                sk_t = anc.get("sub_key_vecs")
+                if isinstance(sk_t, torch.Tensor) and sk_t.numel() > 0:
+                    max_sent_cos = float((sk_t @ k_cpu).max().item())
+                    dense_cos = max(whole_cos, 0.88 * max_sent_cos + 0.12 * whole_cos)
+                else:
+                    dense_cos = whole_cos
+                dense_scores.append(dense_cos)
+
+            # Query-normalized stemmed BM25 (whole-turn + sentence-level max) — bounded in [0, 1] & idle-safe!
+            bm_scores = [0.0] * n_anc
             use_lex = bool(query_text and query_text.strip() and exact_lexical_weight > 0.0)
             if use_lex:
-                q_toks = {t for t in _PAD_TOK_RE.findall(str(query_text).lower()) if t not in _PAD_STOPWORDS}
+                q_toks = list(dict.fromkeys(_pad_tokenize(str(query_text))))
                 if q_toks:
+                    doc_toks_list: list[list[str]] = []
+                    doc_tfs: list[dict[str, int]] = []
                     df: dict[str, int] = {}
                     for anc in self.exact_anchors:
-                        atoks = {t for t in _PAD_TOK_RE.findall(str(anc.get("text") or "").lower()) if t not in _PAD_STOPWORDS}
-                        anchor_toks_list.append(atoks)
-                        for t in atoks:
+                        dtoks = _pad_tokenize(str(anc.get("text") or ""))
+                        doc_toks_list.append(dtoks)
+                        tf: dict[str, int] = {}
+                        for t in dtoks:
+                            tf[t] = tf.get(t, 0) + 1
+                        doc_tfs.append(tf)
+                        for t in tf:
                             df[t] = df.get(t, 0) + 1
-                    n_anc = float(len(self.exact_anchors))
-                    for t in q_toks:
-                        idf_map[t] = math.log(1.0 + (n_anc + 1.0) / (df.get(t, 0) + 1.0))
+                    avgdl = sum(len(d) for d in doc_toks_list) / float(max(n_anc, 1))
+                    k1, b = 1.5, 0.75
+                    q_idfs = [math.log(1.0 + (n_anc - df.get(t, 0) + 0.5) / (df.get(t, 0) + 0.5)) for t in q_toks]
+                    max_possible = sum(w * (k1 + 1.0) / (1.0 + k1 * (1.0 - b + b * 0.5)) for w in q_idfs)
+                    q_idf_sum = sum(q_idfs)
+                    q_tok_set = set(q_toks)
+                    for idx_a, tf in enumerate(doc_tfs):
+                        if not (q_tok_set & tf.keys()):
+                            continue
+                        dl = len(doc_toks_list[idx_a])
+                        s_bm = 0.0
+                        for t, w in zip(q_toks, q_idfs):
+                            f = tf.get(t, 0)
+                            if f > 0:
+                                s_bm += w * (f * (k1 + 1.0)) / (f + k1 * (1.0 - b + b * dl / max(avgdl, 1.0)))
+                        val = s_bm / max(max_possible, 1e-6)
+                        # Check sentence-level lexical coverage for multi-sentence turns (no filler penalty)
+                        sub_sents = split_memory_sentences(str(self.exact_anchors[idx_a].get("text") or ""))
+                        if sub_sents and q_idf_sum > 1e-6:
+                            best_s = 0.0
+                            for ss in sub_sents:
+                                st_set = set(_pad_tokenize(ss))
+                                hit_w = sum(w for t, w in zip(q_toks, q_idfs) if t in st_set)
+                                if hit_w > best_s:
+                                    best_s = hit_w
+                            val = max(val, best_s / q_idf_sum)
+                        bm_scores[idx_a] = min(1.0, val)
                 else:
                     use_lex = False
 
+            # Optional Reciprocal Rank Fusion (RRF) between dense sentence-max and stemmed BM25
+            rrf_norm = [0.0] * n_anc
+            use_rrf = use_lex and exact_rrf_weight > 0.0 and n_anc >= 3
+            if use_rrf:
+                k_rrf = 15.0
+                d_order = sorted(range(n_anc), key=lambda i: dense_scores[i], reverse=True)
+                d_rank = [0] * n_anc
+                for rk, idx_a in enumerate(d_order, start=1):
+                    d_rank[idx_a] = rk
+                b_order = sorted(range(n_anc), key=lambda i: bm_scores[i], reverse=True)
+                b_rank = [0] * n_anc
+                for rk, idx_a in enumerate(b_order, start=1):
+                    b_rank[idx_a] = rk
+                inv_top = 1.0 / (k_rrf + 1.0)
+                for idx_a in range(n_anc):
+                    rrf_val = 0.55 * (1.0 / (k_rrf + d_rank[idx_a])) + (
+                        0.45 * (1.0 / (k_rrf + b_rank[idx_a])) if bm_scores[idx_a] > 0.05 else 0.0
+                    )
+                    rrf_norm[idx_a] = min(1.0, rrf_val / inv_top)
+
             scored: list[tuple[float, float, dict[str, Any]]] = []
-            q_idf_sum = sum(idf_map.values()) if use_lex else 1.0
+            rrf_w = float(min(0.6, max(0.0, exact_rrf_weight))) if use_rrf else 0.0
             for idx_a, anc in enumerate(self.exact_anchors):
-                self._normalize_anchor_fields(anc)
-                raw_cos = float(torch.dot(anc["key_vec"], k_cpu).item())
-                lex_bonus = 0.0
-                if use_lex and q_idf_sum > 1e-6:
-                    shared = q_toks & anchor_toks_list[idx_a]
-                    if shared:
-                        lex_bonus = float(exact_lexical_weight) * (sum(idf_map[t] for t in shared) / q_idf_sum)
-                hybrid_cos = min(1.0, raw_cos + lex_bonus)
+                dense_cos = dense_scores[idx_a]
+                hybrid_cos = min(1.0, dense_cos + float(exact_lexical_weight) * bm_scores[idx_a])
                 if hybrid_cos < exact_min_cos:
                     continue
+                rank_base = (1.0 - rrf_w) * hybrid_cos + rrf_w * rrf_norm[idx_a] if use_rrf else hybrid_cos
                 heat = 1.0 if anc.get("pinned", False) else float(anc.get("heat", 1.0))
-                eff = hybrid_cos * (0.55 + 0.45 * min(1.0, max(0.0, heat))) if exact_use_heat_weighting else hybrid_cos
+                eff = rank_base * (0.55 + 0.45 * min(1.0, max(0.0, heat))) if exact_use_heat_weighting else rank_base
                 scored.append((eff, hybrid_cos, anc))
             scored.sort(key=lambda x: x[0], reverse=True)
 
@@ -711,6 +839,9 @@ class PersistentMoEWeightPad(nn.Module):
             kv = a_copy.get("key_vec")
             if isinstance(kv, torch.Tensor) and kv.is_floating_point():
                 a_copy["key_vec"] = kv.detach().cpu().half()
+            skv = a_copy.get("sub_key_vecs")
+            if isinstance(skv, torch.Tensor) and skv.is_floating_point():
+                a_copy["sub_key_vecs"] = skv.detach().cpu().half()
             compact_anchors.append(a_copy)
         payload = {
             "config": self.cfg.to_dict(),
@@ -749,6 +880,9 @@ class PersistentMoEWeightPad(nn.Module):
             kv = a_copy.get("key_vec")
             if isinstance(kv, torch.Tensor) and kv.is_floating_point():
                 a_copy["key_vec"] = kv.float()
+            skv = a_copy.get("sub_key_vecs")
+            if isinstance(skv, torch.Tensor) and skv.is_floating_point():
+                a_copy["sub_key_vecs"] = skv.float()
             restored_anchors.append(a_copy)
         pad.exact_anchors = restored_anchors
         pad.to(device)

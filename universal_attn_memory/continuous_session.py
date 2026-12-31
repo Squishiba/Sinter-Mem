@@ -36,7 +36,7 @@ import torch
 from torch.nn import functional as F
 
 from .canonical_bridge import CanonicalSpec, VersionedPadCheckpointStore
-from .moe_weight_pad import PadConfig, PadReadResult, PersistentMoEWeightPad
+from .moe_weight_pad import PadConfig, PadReadResult, PersistentMoEWeightPad, split_memory_sentences
 from .sinter_codec import EmbedderPadAdapter
 from .state_snapshot import (
     SystemDelimiters,
@@ -67,8 +67,8 @@ class ContinuousSessionConfig:
     # Continuous retrieval & Adaptive Margin Gating (prevents cross-entity bleed!)
     recall_top_k: int = 3
     recall_min_cos: float = 0.35
-    recall_margin: float = 0.10
-    recall_min_secondary_cos: float = 0.42
+    recall_margin: float = 0.22
+    recall_min_secondary_cos: float = 0.38
     use_heat_weighting: bool = True
     # Generation defaults for local HF PyTorch hosts
     max_new_tokens: int = 128
@@ -195,6 +195,7 @@ class ContinuousSinterSession:
         session_config: ContinuousSessionConfig | None = None,
         device: str | torch.device = "cpu",
         distill_turn_fn: Callable[[str, str], str | None] | None = None,
+        reranker: Any = None,
     ) -> None:
         target_slots = (
             pad.cfg.num_slots
@@ -205,6 +206,7 @@ class ContinuousSinterSession:
         self.cfg = session_config or ContinuousSessionConfig()
         self.device = torch.device(device)
         self.distill_turn_fn = distill_turn_fn
+        self.reranker = reranker
 
         self.pad_dir = Path(pad_dir) if pad_dir is not None else None
         self.store = VersionedPadCheckpointStore(self.pad_dir) if self.pad_dir is not None else None
@@ -426,7 +428,14 @@ class ContinuousSinterSession:
         clean = " ".join(text.strip().split())
         if not clean:
             raise ValueError("Memory text must be non-empty")
-        slots = self.encoder.encode_slots([clean])[0]  # [S, d_z]
+        sub_sents = split_memory_sentences(clean)
+        if sub_sents:
+            encoded_all = self.encoder.encode_slots([clean] + sub_sents)
+            slots = encoded_all[0]  # [S, d_z]
+            sub_key_vecs = encoded_all[1:, 0, :]  # [M, d_z]
+        else:
+            slots = self.encoder.encode_slots([clean])[0]  # [S, d_z]
+            sub_key_vecs = None
         if topic_hint and topic_hint.strip():
             hint_key = self.encoder.encode_slots([topic_hint.strip()])[0][0]
             key = F.normalize(0.5 * slots[0] + 0.5 * hint_key, p=2, dim=-1, eps=1e-6)
@@ -438,6 +447,7 @@ class ContinuousSinterSession:
             slots,
             exact_fact_text=clean,
             exact_fact_meta=meta,
+            sub_key_vecs=sub_key_vecs,
             pinned=pinned,
             initial_heat=initial_heat,
             supersede_cos=supersede_cos,
@@ -484,11 +494,15 @@ class ContinuousSinterSession:
         if best_cos < 0.55:
             target_aid = None
 
+        new_clean = new_text.strip()
+        sub_sents = split_memory_sentences(new_clean)
+        sub_key_vecs = self.encoder.encode_slots(sub_sents)[:, 0, :] if sub_sents else None
         info = self.pad.write(
             key,
             z_new,
-            exact_fact_text=new_text.strip(),
+            exact_fact_text=new_clean,
             exact_fact_meta=meta,
+            sub_key_vecs=sub_key_vecs,
             anchor_id=target_aid,
             pinned=pinned,
             advance_turn=False,
@@ -517,19 +531,57 @@ class ContinuousSinterSession:
         min_cos: float | None = None,
         margin: float | None = None,
         min_secondary_cos: float | None = None,
+        rerank_candidates: int = 20,
+        rerank_min_logit: float = -0.5,
     ) -> PadReadResult:
-        """Query ``M_theta`` with adaptive margin gating and optional reconsolidation."""
-        q_key = self.encoder.encode_slots([query])[0][0]
+        """Query ``M_theta`` with adaptive margin gating, optional Stage-2 reranking, and reconsolidation."""
+        enc_q = getattr(self.encoder, "encode_query_slots", None)
+        q_key = (enc_q([query])[0][0] if callable(enc_q) else self.encoder.encode_slots([query])[0][0])
+        eff_k = self.cfg.recall_top_k if top_k is None else int(top_k)
+        eff_min_cos = self.cfg.recall_min_cos if min_cos is None else float(min_cos)
+        eff_margin = self.cfg.recall_margin if margin is None else margin
+        eff_min_sec = self.cfg.recall_min_secondary_cos if min_secondary_cos is None else float(min_secondary_cos)
+
+        if self.reranker is not None and eff_k > 0 and self.pad.exact_anchors:
+            cand_k = max(int(rerank_candidates), eff_k * 5)
+            stage1 = self.pad.read(
+                q_key,
+                query_text=query,
+                reheat=False,
+                exact_top_k=cand_k,
+                exact_min_cos=max(0.0, eff_min_cos - 0.15),
+                exact_margin=None,
+                exact_min_secondary_cos=0.0,
+                exact_use_heat_weighting=self.cfg.use_heat_weighting,
+            )
+            reranked = _rerank_anchor_hits(
+                self.reranker,
+                query,
+                stage1.exact_anchors,
+                top_k=eff_k,
+                min_logit=rerank_min_logit,
+            )
+            if reheat and reranked:
+                reheat_ids = {str(h["anchor_id"]) for h in reranked}
+                for anc in self.pad.exact_anchors:
+                    self.pad._normalize_anchor_fields(anc)
+                    if anc["anchor_id"] in reheat_ids:
+                        anc["recall_count"] = int(anc.get("recall_count", 0)) + 1
+                        if anc.get("pinned"):
+                            anc["heat"] = 1.0
+                        else:
+                            anc["heat"] = min(1.0, float(anc.get("heat", 1.0)) + float(self.pad.cfg.bank_reheat_boost))
+            stage1.exact_anchors = reranked
+            return stage1
+
         return self.pad.read(
             q_key,
             query_text=query,
             reheat=reheat,
-            exact_top_k=self.cfg.recall_top_k if top_k is None else int(top_k),
-            exact_min_cos=self.cfg.recall_min_cos if min_cos is None else float(min_cos),
-            exact_margin=self.cfg.recall_margin if margin is None else margin,
-            exact_min_secondary_cos=(
-                self.cfg.recall_min_secondary_cos if min_secondary_cos is None else float(min_secondary_cos)
-            ),
+            exact_top_k=eff_k,
+            exact_min_cos=eff_min_cos,
+            exact_margin=eff_margin,
+            exact_min_secondary_cos=eff_min_sec,
             exact_use_heat_weighting=self.cfg.use_heat_weighting,
         )
 
@@ -917,6 +969,84 @@ def _group_completed_turn_units(msgs: list[Any]) -> list[list[int]]:
     return units
 
 
+def _estimate_span_tokens(msgs: list[Any], span: list[int]) -> int:
+    """Deterministic ~4 chars/token estimate for an atomic turn unit (incl. tool calls/results)."""
+    chars = 0
+    for idx in span:
+        if 0 <= idx < len(msgs):
+            m = msgs[idx]
+            if isinstance(m, dict):
+                try:
+                    chars += len(json.dumps(m, ensure_ascii=False, separators=(",", ":")))
+                except Exception:
+                    chars += len(str(m))
+            else:
+                chars += len(str(m))
+    return max(4 * max(len(span), 1), chars // 4)
+
+
+def _compute_epoch_trim_count(
+    unit_tokens: list[int],
+    max_window_tokens: int,
+    min_keep_turns: int = 2,
+) -> int:
+    """Deterministic forward-scan Epoch Reset trim count.
+
+    Walks completed turn units left-to-right maintaining the active epoch
+    ``[epoch_start .. i]``. Whenever adding unit ``i`` exceeds ``max_window_tokens``,
+    graduates the epoch and resets ``epoch_start = max(epoch_start + 1, i - min_keep_turns + 1)``.
+
+    Because the decision at step ``i`` depends ONLY on the prefix ``unit_tokens[0..i]``,
+    ``epoch_start`` remains IDENTICAL on every subsequent turn in the new epoch until
+    the new epoch itself crosses ``max_window_tokens`` — preserving 100% upstream KV
+    prefix cache hits across the entire epoch (~9x less wasted prefill than rolling trims!).
+    """
+    n = len(unit_tokens)
+    if n == 0 or max_window_tokens <= 0:
+        return 0
+    keep = max(1, int(min_keep_turns))
+    epoch_start = 0
+    epoch_toks = 0
+    for i, t in enumerate(unit_tokens):
+        if epoch_toks + t > max_window_tokens and (i - epoch_start) >= keep:
+            new_start = max(epoch_start + 1, i - keep + 1)
+            epoch_start = new_start
+            epoch_toks = sum(unit_tokens[epoch_start : i + 1])
+        else:
+            epoch_toks += t
+    return epoch_start
+
+
+def _rerank_anchor_hits(
+    reranker: Any,
+    query: str,
+    hits: list[dict[str, Any]],
+    *,
+    top_k: int,
+    min_logit: float = -0.5,
+    fuse_alpha: float = 0.25,
+) -> list[dict[str, Any]]:
+    """Stage-2 Cross-Encoder reranking + Stage-1/2 probability fusion."""
+    if not hits or top_k <= 0:
+        return []
+    docs = [str(h.get("text") or "") for h in hits]
+    logits = reranker.score(query, docs)
+    scored: list[tuple[float, float, dict[str, Any]]] = []
+    for h, lg in zip(hits, logits):
+        lg_f = float(lg)
+        if lg_f < float(min_logit):
+            continue
+        prob = 1.0 / (1.0 + float(torch.exp(torch.tensor(-max(-20.0, min(20.0, lg_f)))).item()))
+        s1 = float(h.get("eff_score", h.get("score", 0.0)))
+        fused = (1.0 - float(fuse_alpha)) * prob + float(fuse_alpha) * s1
+        hc = dict(h)
+        hc["rerank_logit"] = round(lg_f, 4)
+        hc["eff_score"] = round(fused, 4)
+        scored.append((fused, lg_f, hc))
+    scored.sort(key=lambda x: (x[0], x[1]), reverse=True)
+    return [x[2] for x in scored[:top_k]]
+
+
 def _format_graduated_turn_unit(
     msgs: list[Any],
     unit_indices: list[int],
@@ -1072,6 +1202,9 @@ class ContinuousModeController:
         recent_window_turns: int = 12,
         trim_stride: int = 6,
         trim_graduated_messages: bool = True,
+        max_window_tokens: int = 0,
+        min_keep_turns: int = 2,
+        reranker: Any = None,
         autosave_every_turns: int = 5,
         max_auto_snapshots: int = 4,
         max_total_snapshots: int = 12,
@@ -1084,10 +1217,13 @@ class ContinuousModeController:
         self.pad_dir.mkdir(parents=True, exist_ok=True)
         self.state_path = self.pad_dir / "continuous_state.json"
         self.encoder = encoder
+        self.reranker = reranker
         self._default_enabled = bool(default_enabled)
         self._recent_window_turns = max(1, int(recent_window_turns))
         self._trim_stride = max(1, int(trim_stride))
         self._trim_graduated_messages = bool(trim_graduated_messages)
+        self._max_window_tokens = max(0, int(max_window_tokens))
+        self._min_keep_turns = max(1, int(min_keep_turns))
         self._autosave_every_turns = max(0, int(autosave_every_turns))
         self._max_auto_snapshots = max(1, int(max_auto_snapshots))
         self._max_total_snapshots = max(self._max_auto_snapshots, int(max_total_snapshots))
@@ -1106,6 +1242,8 @@ class ContinuousModeController:
             "recent_window_turns": None,
             "trim_stride": None,
             "trim_graduated_messages": None,
+            "max_window_tokens_by_scope": {},
+            "min_keep_turns_by_scope": {},
             "graduated_hashes_by_scope": {},
         }
         self._sessions: dict[str, ContinuousSinterSession] = {}
@@ -1247,6 +1385,16 @@ class ContinuousModeController:
                 self._state["trim_stride"] = (max(1, int(tst)) if tst is not None else None)
                 tgm = raw.get("trim_graduated_messages")
                 self._state["trim_graduated_messages"] = (bool(tgm) if tgm is not None else None)
+                mwt_raw = raw.get("max_window_tokens_by_scope")
+                if isinstance(mwt_raw, dict):
+                    self._state["max_window_tokens_by_scope"] = {
+                        str(k): max(0, int(v)) for k, v in mwt_raw.items() if v is not None
+                    }
+                mkt_raw = raw.get("min_keep_turns_by_scope")
+                if isinstance(mkt_raw, dict):
+                    self._state["min_keep_turns_by_scope"] = {
+                        str(k): max(1, int(v)) for k, v in mkt_raw.items() if v is not None
+                    }
                 gh_map_raw = raw.get("graduated_hashes_by_scope")
                 if isinstance(gh_map_raw, dict):
                     self._state["graduated_hashes_by_scope"] = {
@@ -1281,6 +1429,24 @@ class ContinuousModeController:
     def _effective_trim_graduated(self) -> bool:
         v = self._state.get("trim_graduated_messages")
         return bool(v) if v is not None else self._trim_graduated_messages
+
+    def _effective_max_window_tokens(self, scope: str | None = None) -> int:
+        sc = self._norm_scope(scope)
+        m = self._state.get("max_window_tokens_by_scope") or {}
+        if sc in m:
+            return max(0, int(m[sc]))
+        if "global" in m:
+            return max(0, int(m["global"]))
+        return self._max_window_tokens
+
+    def _effective_min_keep_turns(self, scope: str | None = None) -> int:
+        sc = self._norm_scope(scope)
+        m = self._state.get("min_keep_turns_by_scope") or {}
+        if sc in m:
+            return max(1, int(m[sc]))
+        if "global" in m:
+            return max(1, int(m["global"]))
+        return self._min_keep_turns
 
     def _compact_pad_config(self) -> PadConfig:
         """Compact ~25 KB/bank PadConfig for Stage 3 gateway/continuous mode (capped <= ~2 MB total)."""
@@ -1437,6 +1603,8 @@ class ContinuousModeController:
         recent_window_turns: int | None = None,
         trim_stride: int | None = None,
         trim_graduated_messages: bool | None = None,
+        max_window_tokens: int | None = None,
+        min_keep_turns: int | None = None,
     ) -> dict[str, Any]:
         with self._lock:
             self._load_state_locked()
@@ -1450,6 +1618,14 @@ class ContinuousModeController:
                 self._state["trim_stride"] = max(1, int(trim_stride))
             if trim_graduated_messages is not None:
                 self._state["trim_graduated_messages"] = bool(trim_graduated_messages)
+            if max_window_tokens is not None:
+                mwt = dict(self._state.get("max_window_tokens_by_scope") or {})
+                mwt[sc] = max(0, int(max_window_tokens))
+                self._state["max_window_tokens_by_scope"] = mwt
+            if min_keep_turns is not None:
+                mkt = dict(self._state.get("min_keep_turns_by_scope") or {})
+                mkt[sc] = max(1, int(min_keep_turns))
+                self._state["min_keep_turns_by_scope"] = mkt
             self._save_state_locked()
             return self.status_dict(scope=sc)
 
@@ -1520,6 +1696,9 @@ class ContinuousModeController:
                 "recent_window_turns": self._effective_window_turns(),
                 "trim_stride": self._effective_trim_stride(),
                 "trim_graduated_messages": self._effective_trim_graduated(),
+                "max_window_tokens": self._effective_max_window_tokens(sc),
+                "min_keep_turns": self._effective_min_keep_turns(sc),
+                "reranker": (self.reranker.name if self.reranker is not None and hasattr(self.reranker, "name") else ""),
                 "pad_dir": str(self.pad_dir),
                 "encoder": self.encoder.name if hasattr(self.encoder, "name") else type(self.encoder).__name__,
                 "pad_dim": int(sess.pad.cfg.canonical_dim),
@@ -2157,6 +2336,34 @@ class ContinuousModeController:
                 )
                 return {"ok": True, "action": "trim", "message": f"Graduated message trimming: **{mode_desc}**.", "status": st}
 
+            if sub == "budget":
+                bparts = arg.strip().split()
+                if not bparts:
+                    cur_b = self._effective_max_window_tokens(sc)
+                    cur_k = self._effective_min_keep_turns(sc)
+                    desc = f"**{cur_b} tokens** (epoch reset keeping {cur_k} turns)" if cur_b > 0 else "**OFF** (fixed turn window)"
+                    return {"ok": True, "action": "budget", "message": f"Token-budget Epoch Reset (`{sc}`): {desc}. Usage: `/continuous budget <tokens|off> [min_keep_turns]`"}
+                if bparts[0].lower() in ("off", "0", "none"):
+                    st = self.set_enabled(self.is_enabled(sc), scope=sc, max_window_tokens=0)
+                    return {"ok": True, "action": "budget", "message": f"Token-budget Epoch Reset turned **OFF** for `{sc}` (using fixed {st['recent_window_turns']}-turn window).", "status": st}
+                try:
+                    tok_cap = int(bparts[0])
+                    min_k = int(bparts[1]) if len(bparts) > 1 else None
+                    if tok_cap < 256 or (min_k is not None and min_k < 1):
+                        raise ValueError()
+                except ValueError:
+                    return {"ok": False, "action": "budget", "message": "Usage: `/continuous budget <tokens>=256 | off> [min_keep_turns>=1]`"}
+                st = self.set_enabled(self.is_enabled(sc), scope=sc, max_window_tokens=tok_cap, min_keep_turns=min_k)
+                return {
+                    "ok": True,
+                    "action": "budget",
+                    "message": (
+                        f"Token-budget Epoch Reset set for `{sc}`: grow cleanly up to **{st['max_window_tokens']} tokens**, "
+                        f"then graduate epoch & keep **{st['min_keep_turns']} recent turns**."
+                    ),
+                    "status": st,
+                }
+
             help_msg = (
                 "Continuous Sinter commands (`/continuous` or `!continuous`):\n"
                 "- `/continuous` — toggle ON/OFF for this scope\n"
@@ -2206,15 +2413,31 @@ class ContinuousModeController:
             recent_k = self._effective_window_turns()
             stride = self._effective_trim_stride()
             trim_old = self._effective_trim_graduated()
+            max_win_toks = self._effective_max_window_tokens(sc)
+            min_keep = self._effective_min_keep_turns(sc)
+
+            def _plan_window_trim(messages_list: list[Any]) -> tuple[list[list[int]], int, int]:
+                """Return ``(completed_units, grad_units_n, trim_units_n)`` deterministically."""
+                turn_units = _group_completed_turn_units(messages_list)
+                if not turn_units:
+                    return [], 0, 0
+                if max_win_toks > 0:
+                    # Token-budget Epoch Reset mode: zero trims until budget crossed, then reset to min_keep!
+                    unit_toks = [_estimate_span_tokens(messages_list, sp) for sp in turn_units]
+                    epoch_trim_n = _compute_epoch_trim_count(unit_toks, max_win_toks, min_keep)
+                    return turn_units, epoch_trim_n, (epoch_trim_n if trim_old else 0)
+                overflow = len(turn_units) - recent_k
+                if overflow <= 0:
+                    return turn_units, 0, 0
+                trim_n = ((overflow // stride) * stride) if (trim_old and overflow >= stride) else 0
+                return turn_units, overflow, trim_n
 
             if is_tool_continuation:
                 trimmed_count = 0
                 msgs = payload.get("messages")
-                if trim_old and isinstance(msgs, list) and len(msgs) > recent_k + 1:
-                    turn_units = _group_completed_turn_units(msgs)
-                    overflow = len(turn_units) - recent_k
-                    if overflow >= stride:
-                        trim_units_n = (overflow // stride) * stride
+                if trim_old and isinstance(msgs, list) and len(msgs) >= 3:
+                    turn_units, _, trim_units_n = _plan_window_trim(msgs)
+                    if trim_units_n > 0:
                         drop_indices: set[int] = set()
                         for span in turn_units[:trim_units_n]:
                             drop_indices.update(span)
@@ -2244,7 +2467,7 @@ class ContinuousModeController:
             # 1. Smoothly graduate older COMPLETED TURN UNITS into the PRIMARY write core.
             #    Each unit is atomic: [human user msg, tool calls/results..., final assistant reply],
             #    so tool-heavy agentic turns graduate & trim cleanly with ZERO orphaned tool messages,
-            #    in stride batches of trim_stride to preserve upstream KV prefix caching!
+            #    in stride batches or token-budget Epoch Resets to preserve upstream KV prefix caching!
             gh_by_scope: dict[str, list[str]] = dict(self._state.get("graduated_hashes_by_scope") or {})
             graduated_hashes: list[str] = list(gh_by_scope.get(sc) or [])
             grad_set = set(graduated_hashes)
@@ -2252,13 +2475,11 @@ class ContinuousModeController:
             trimmed_count = 0
 
             msgs = payload.get("messages")
-            if isinstance(msgs, list) and len(msgs) > recent_k + 1:
-                turn_units = _group_completed_turn_units(msgs)
-                overflow = len(turn_units) - recent_k
-                if overflow > 0:
-                    trim_units_n = ((overflow // stride) * stride) if (trim_old and overflow >= stride) else 0
-                    drop_indices: set[int] = set()
-                    for u_idx, span in enumerate(turn_units[:overflow]):
+            if isinstance(msgs, list) and len(msgs) >= 3:
+                turn_units, grad_units_n, trim_units_n = _plan_window_trim(msgs)
+                if grad_units_n > 0:
+                    drop_indices = set()
+                    for u_idx, span in enumerate(turn_units[:grad_units_n]):
                         ex_text = _format_graduated_turn_unit(
                             msgs,
                             span,
@@ -2288,11 +2509,13 @@ class ContinuousModeController:
                         self._state["graduated_hashes_by_scope"] = gh_by_scope
                         self._save_state_locked()
 
-            # 2. Multi-Core Weighted Recall + Cross-Core Adaptive Margin Gating!
-            q_key = prim_sess.encoder.encode_slots([user_text])[0][0]
+            # 2. Multi-Core Weighted Recall + Optional Stage-2 Cross-Encoder Reranking + Adaptive Margin Gating!
+            enc_q = getattr(prim_sess.encoder, "encode_query_slots", None)
+            q_key = (enc_q([user_text])[0][0] if callable(enc_q) else prim_sess.encoder.encode_slots([user_text])[0][0])
             candidates: list[tuple[float, float, str, float, dict[str, Any]]] = []
             max_avail = 0.0
             persona_lines: list[str] = []
+            use_reranker = self.reranker is not None
 
             for c in mounted:
                 cname = c["name"]
@@ -2306,12 +2529,14 @@ class ContinuousModeController:
                     else:
                         persona_lines.append(f"- [{cname}]: {pdir}")
 
+                stage1_k = max(15, cs.cfg.recall_top_k * 5) if use_reranker else cs.cfg.recall_top_k
+                stage1_min = max(0.0, cs.cfg.recall_min_cos - 0.15) if use_reranker else cs.cfg.recall_min_cos
                 rr = cs.pad.read(
                     q_key,
                     query_text=user_text,
                     reheat=False,  # Reheat only the winning cross-core memories below!
-                    exact_top_k=cs.cfg.recall_top_k,
-                    exact_min_cos=cs.cfg.recall_min_cos,
+                    exact_top_k=stage1_k,
+                    exact_min_cos=stage1_min,
                     exact_margin=None,
                     exact_min_secondary_cos=cs.cfg.recall_min_secondary_cos,
                     exact_use_heat_weighting=cs.cfg.use_heat_weighting,
@@ -2321,29 +2546,56 @@ class ContinuousModeController:
                     weighted_eff = float(hit["eff_score"]) * cweight
                     candidates.append((weighted_eff, float(hit["score"]), cname, cweight, hit))
 
-            # Deduplicate identical text across cores & apply cross-core Adaptive Margin Gating
-            candidates.sort(key=lambda x: x[0], reverse=True)
+            # Optional Stage-2 Cross-Encoder reranking across the deduplicated multi-core candidate pool
+            max_k = max(int(prim_sess.cfg.recall_top_k), len(mounted))
             winners: list[tuple[float, float, str, float, dict[str, Any]]] = []
             seen_texts: set[str] = set()
-            max_k = max(int(prim_sess.cfg.recall_top_k), len(mounted))
-            margin = float(prim_sess.cfg.recall_margin)
-            min_sec = float(prim_sess.cfg.recall_min_secondary_cos)
-            top_weighted = candidates[0][0] if candidates else 0.0
 
-            for weff, rcos, cname, cweight, hit in candidates:
-                txt_key = str(hit["text"]).strip().lower()
-                if txt_key in seen_texts:
-                    continue
-                if winners:
-                    # Allow up to 1 strong hit from each mounted core if reasonably close, else apply tight margin
-                    same_core_count = sum(1 for w in winners if w[2] == cname)
-                    eff_margin = margin if same_core_count > 0 else max(margin, 0.14)
-                    if weff < top_weighted - eff_margin or rcos < min_sec:
+            if use_reranker and candidates:
+                candidates.sort(key=lambda x: x[0], reverse=True)
+                dedup_cands: list[tuple[float, float, str, float, dict[str, Any]]] = []
+                for tup in candidates:
+                    tk = str(tup[4]["text"]).strip().lower()
+                    if tk not in seen_texts:
+                        seen_texts.add(tk)
+                        dedup_cands.append(tup)
+                    if len(dedup_cands) >= 20:
+                        break
+                rr_logits = self.reranker.score(user_text, [str(t[4]["text"]) for t in dedup_cands])
+                rescored: list[tuple[float, float, str, float, dict[str, Any]]] = []
+                for (weff, rcos, cname, cweight, hit), lg in zip(dedup_cands, rr_logits):
+                    lg_f = float(lg)
+                    if lg_f < -0.5:
                         continue
-                winners.append((weff, rcos, cname, cweight, hit))
-                seen_texts.add(txt_key)
-                if len(winners) >= max_k:
-                    break
+                    prob = 1.0 / (1.0 + float(torch.exp(torch.tensor(-max(-20.0, min(20.0, lg_f)))).item()))
+                    fused = (0.75 * prob + 0.25 * min(1.0, weff)) * min(1.5, cweight)
+                    hc = dict(hit)
+                    hc["rerank_logit"] = round(lg_f, 4)
+                    hc["eff_score"] = round(fused, 4)
+                    rescored.append((fused, rcos, cname, cweight, hc))
+                rescored.sort(key=lambda x: x[0], reverse=True)
+                winners = rescored[:max_k]
+            else:
+                # Deduplicate identical text across cores & apply cross-core Adaptive Margin Gating
+                candidates.sort(key=lambda x: x[0], reverse=True)
+                margin = float(prim_sess.cfg.recall_margin)
+                min_sec = float(prim_sess.cfg.recall_min_secondary_cos)
+                top_weighted = candidates[0][0] if candidates else 0.0
+
+                for weff, rcos, cname, cweight, hit in candidates:
+                    txt_key = str(hit["text"]).strip().lower()
+                    if txt_key in seen_texts:
+                        continue
+                    if winners:
+                        # Allow up to 1 strong hit from each mounted core if reasonably close, else apply tight margin
+                        same_core_count = sum(1 for w in winners if w[2] == cname)
+                        eff_margin = margin if same_core_count > 0 else max(margin, 0.14)
+                        if weff < top_weighted - eff_margin or rcos < min_sec:
+                            continue
+                    winners.append((weff, rcos, cname, cweight, hit))
+                    seen_texts.add(txt_key)
+                    if len(winners) >= max_k:
+                        break
 
             # Reheat winning memories in their own home cores!
             recalled_ids: list[str] = []

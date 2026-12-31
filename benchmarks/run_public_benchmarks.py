@@ -45,15 +45,18 @@ from universal_attn_memory import (
     ContinuousModeController,
     ContinuousSessionConfig,
     ContinuousSinterSession,
+    CrossEncoderReranker,
     HuggingFaceCPUEmbedder,
     PadConfig,
     SemanticSidecarRouter,
     StoredLesson,
     UnifiedStateSnapshotEngine,
+    build_optional_reranker,
     compute_model_fingerprint,
     detect_system_delimiters,
     run_model_verification,
 )
+from universal_attn_memory.moe_weight_pad import split_memory_sentences
 from universal_attn_memory.verify_cli import _encode_chat_prompt, _encode_user_tail
 
 
@@ -505,6 +508,8 @@ def eval_locomo(
     *,
     num_convs: int = 3,
     top_k_snaps: int = 3,
+    reranker: Any = None,
+    pair_turns: bool = False,
     device: str = "cuda:0",
 ) -> dict[str, Any]:
     """Evaluate Continuous Sinter (compact 1-slot fp16 MoE pad + UnifiedStateSnapshotEngine) on official LoCoMo."""
@@ -531,42 +536,70 @@ def eval_locomo(
             key=lambda x: int(x.split("_")[1]),
         )
 
-        # Build dia_id -> timestamped memory string & ingest all turns into a compact Continuous Pad!
+        # Build dia_id -> timestamped memory string & ingest turns into a compact Continuous Pad!
         dia_to_text: dict[str, str] = {}
         with tempfile.TemporaryDirectory() as td:
-            ctrl = ContinuousModeController(td, encoder=embedder, default_enabled=True)
+            ctrl = ContinuousModeController(td, encoder=embedder, reranker=reranker, default_enabled=True)
             sess = ctrl._ensure_session_locked("default")
+            sess.reranker = reranker
             t_w0 = time.perf_counter()
             snaps_by_aid: dict[str, Any] = {}
             dia_to_aid: dict[str, str] = {}
 
-            # Collect all turns first, batch-encode keys in one vectorized pass (fast!), then write + capture snapshots
-            turn_records: list[tuple[str, str]] = []
+            # Collect turns (or 2-turn exchange pairs matching real ContinuousSinterSession graduation)
+            turn_records: list[tuple[list[str], str]] = []
             for sk in sess_keys:
                 dt = str(conv.get(f"{sk}_date_time") or "").strip()
-                turns = conv.get(sk) or []
-                for trn in turns:
-                    did = str(trn.get("dia_id") or "")
-                    spk = str(trn.get("speaker") or "")
-                    txt = str(trn.get("text") or "").strip()
-                    if not txt:
-                        continue
-                    mem_text = f"[{dt}] {spk}: {txt}" if dt else f"{spk}: {txt}"
-                    dia_to_text[did] = mem_text
-                    turn_records.append((did, mem_text))
+                turns = [t for t in (conv.get(sk) or []) if str(t.get("text") or "").strip()]
+                if pair_turns:
+                    for idx_p in range(0, len(turns), 2):
+                        chunk = turns[idx_p : idx_p + 2]
+                        dids = [str(t.get("dia_id") or "") for t in chunk]
+                        body = " | ".join(
+                            f"{str(t.get('speaker') or '')}: {str(t.get('text') or '').strip()}"
+                            for t in chunk
+                        )
+                        mem_text = f"[{dt}] {body}" if dt else body
+                        for d in dids:
+                            dia_to_text[d] = mem_text
+                        turn_records.append((dids, mem_text))
+                else:
+                    for trn in turns:
+                        did = str(trn.get("dia_id") or "")
+                        spk = str(trn.get("speaker") or "")
+                        txt = str(trn.get("text") or "").strip()
+                        mem_text = f"[{dt}] {spk}: {txt}" if dt else f"{spk}: {txt}"
+                        dia_to_text[did] = mem_text
+                        turn_records.append(([did], mem_text))
 
             vecs = torch.from_numpy(embedder.encode([m for _, m in turn_records])).float()
-            for idx_t, (did, mem_text) in enumerate(turn_records):
+            all_sub_sents: list[str] = []
+            sub_slices: list[tuple[int, int]] = []
+            for _, mem_text in turn_records:
+                ss = split_memory_sentences(mem_text)
+                s0 = len(all_sub_sents)
+                all_sub_sents.extend(ss)
+                sub_slices.append((s0, len(all_sub_sents)))
+            sub_vecs_all = (
+                torch.from_numpy(embedder.encode(all_sub_sents)).float()
+                if all_sub_sents
+                else None
+            )
+            for idx_t, (dids, mem_text) in enumerate(turn_records):
                 k = vecs[idx_t]
+                s0, s1 = sub_slices[idx_t]
+                skv = sub_vecs_all[s0:s1] if (sub_vecs_all is not None and s1 > s0) else None
                 info = sess.pad.write(
                     k,
                     k.unsqueeze(0),
                     exact_fact_text=mem_text,
-                    exact_fact_meta={"dia_id": did},
+                    exact_fact_meta={"dia_id": dids[0], "dia_ids": dids},
+                    sub_key_vecs=skv,
                     advance_turn=False,
                 )
                 aid = str(info["anchor_id"])
-                dia_to_aid[did] = aid
+                for d in dids:
+                    dia_to_aid[d] = aid
                 if aid not in snaps_by_aid:
                     snaps_by_aid[aid] = snap_engine.capture_snapshot(
                         model,
@@ -602,10 +635,15 @@ def eval_locomo(
                 )
                 f1_off_by_cat[cat].append(_token_f1(rep_off, ans))
 
-                # Sinter Continuous Pad recall (Top-K clean-branch snapshots)
-                rr = sess.recall(q_txt, reheat=True, top_k=top_k_snaps, min_cos=0.25, margin=None)
+                # Sinter Continuous Pad recall (Top-K clean-branch snapshots, optional Stage-2 reranker)
+                rr = sess.recall(q_txt, reheat=True, top_k=top_k_snaps, min_cos=0.25, margin=None, rerank_min_logit=-10.0)
                 recalled_aids = [str(a["anchor_id"]) for a in rr.exact_anchors]
-                recalled_dids = {str(a["meta"].get("dia_id") or "") for a in rr.exact_anchors}
+                recalled_dids = {
+                    str(d)
+                    for a in rr.exact_anchors
+                    for d in (a["meta"].get("dia_ids") or [a["meta"].get("dia_id") or ""])
+                    if d
+                }
                 if ev_ids:
                     route_recall_tot += 1
                     if any(e in recalled_dids for e in ev_ids):
@@ -722,9 +760,12 @@ def main() -> None:
     p.add_argument("--models", nargs="*", default=[], help="Local HF model paths for zsRE/CounterFact/LoCoMo")
     p.add_argument("--verify-models", nargs="*", default=[], help="Local HF model paths for 7-test sinter-verify")
     p.add_argument("--embed-model", default="sentence-transformers/all-MiniLM-L6-v2")
+    p.add_argument("--reranker-model", default="")
     p.add_argument("--zsre-n", type=int, default=200)
     p.add_argument("--counterfact-n", type=int, default=200)
     p.add_argument("--locomo-convs", type=int, default=3)
+    p.add_argument("--locomo-top-k", type=int, default=3)
+    p.add_argument("--locomo-pair-turns", action="store_true")
     p.add_argument("--device", default="cuda:0")
     p.add_argument("--out-json", required=True)
     args = p.parse_args()
@@ -735,9 +776,11 @@ def main() -> None:
     print(f"=== Sinter Public Benchmark Suite on {gpu_name} ===", flush=True)
 
     embedder = HuggingFaceCPUEmbedder(args.embed_model, local_files_only=True)
+    reranker = build_optional_reranker(args.reranker_model, local_files_only=True, device=args.device)
     results: dict[str, Any] = {
         "device_name": gpu_name,
         "embedder": embedder.name,
+        "reranker": (reranker.name if reranker is not None else ""),
         "models": {},
         "verify": [],
     }
@@ -768,8 +811,21 @@ def main() -> None:
 
         loc_p = data_dir / "locomo10.json"
         if loc_p.exists() and args.locomo_convs > 0:
-            print(f"  [LoCoMo convs={args.locomo_convs}] running...", flush=True)
-            m_res["locomo"] = eval_locomo(model, tok, snap_engine, delims, fp, embedder, loc_p, num_convs=args.locomo_convs, device=args.device)
+            print(f"  [LoCoMo convs={args.locomo_convs} pair={args.locomo_pair_turns} top_k={args.locomo_top_k}] running...", flush=True)
+            m_res["locomo"] = eval_locomo(
+                model,
+                tok,
+                snap_engine,
+                delims,
+                fp,
+                embedder,
+                loc_p,
+                num_convs=args.locomo_convs,
+                top_k_snaps=args.locomo_top_k,
+                reranker=reranker,
+                pair_turns=bool(args.locomo_pair_turns),
+                device=args.device,
+            )
             print(f"  [LoCoMo] {json.dumps(m_res['locomo'])}", flush=True)
 
         results["models"][mname] = m_res

@@ -246,12 +246,37 @@ class HashNgramEmbedder:
         return _l2_normalize_rows(mat)
 
 
+_BGE_QUERY_PREFIX = "Represent this sentence for searching relevant passages: "
+
+
+def _detect_embedder_pooling_and_prefix(model_id: str, pooling: str = "auto", query_prefix: str | None = None) -> tuple[str, str]:
+    """Auto-select optimal pooling & query prefix for common HF retrieval families."""
+    low = (model_id or "").lower()
+    if pooling and pooling != "auto":
+        eff_pool = pooling
+    elif "bge" in low:
+        eff_pool = "cls"
+    elif "qwen3-embedding" in low or "qwen3_embedding" in low:
+        eff_pool = "last"
+    else:
+        eff_pool = "mean"
+
+    if query_prefix is not None:
+        eff_prefix = query_prefix
+    elif "bge" in low:
+        eff_prefix = _BGE_QUERY_PREFIX
+    else:
+        eff_prefix = ""
+    return eff_pool, eff_prefix
+
+
 class HuggingFaceCPUEmbedder:
     """Tiny local CPU Transformer embedder using ``transformers`` + ``torch``.
 
-    Matches Sentence-Transformers mean-pooling + L2 normalization exactly
-    (e.g. ``sentence-transformers/all-MiniLM-L6-v2``, ``BAAI/bge-small-en-v1.5``)
-    without requiring the ``sentence-transformers`` package.
+    Automatically matches each model family's native pooling & query instruction
+    prefix (``all-MiniLM-L6-v2`` mean pooling, ``BAAI/bge-*`` CLS pooling + BGE
+    query prefix, ``Qwen3-Embedding`` last-token pooling) without requiring the
+    ``sentence-transformers`` package.
     """
 
     def __init__(
@@ -259,8 +284,11 @@ class HuggingFaceCPUEmbedder:
         model_name_or_path: str = "sentence-transformers/all-MiniLM-L6-v2",
         *,
         local_files_only: bool = False,
-        max_length: int = 128,
+        max_length: int = 256,
         cache_size: int = 512,
+        pooling: str = "auto",
+        query_prefix: str | None = None,
+        device: str = "cpu",
     ) -> None:
         import torch
         from transformers import AutoModel, AutoTokenizer
@@ -268,6 +296,10 @@ class HuggingFaceCPUEmbedder:
         self._torch = torch
         self._model_id = str(model_name_or_path)
         self._max_length = int(max_length)
+        self._device = str(device)
+        self._pooling, self._query_prefix = _detect_embedder_pooling_and_prefix(
+            self._model_id, pooling=pooling, query_prefix=query_prefix
+        )
         self._tokenizer = AutoTokenizer.from_pretrained(
             self._model_id,
             local_files_only=local_files_only,
@@ -277,7 +309,7 @@ class HuggingFaceCPUEmbedder:
             local_files_only=local_files_only,
         )
         self._model.eval()
-        self._model.to("cpu")
+        self._model.to(self._device)
         self._dim = int(getattr(self._model.config, "hidden_size", 384))
         self._cache_size = max(16, int(cache_size))
         self._cache: OrderedDict[str, np.ndarray] = OrderedDict()
@@ -290,6 +322,26 @@ class HuggingFaceCPUEmbedder:
     @property
     def dim(self) -> int:
         return self._dim
+
+    @property
+    def pooling(self) -> str:
+        return self._pooling
+
+    @property
+    def query_prefix(self) -> str:
+        return self._query_prefix
+
+    def encode_queries(self, texts: Sequence[str]) -> np.ndarray:
+        """Encode search/recall queries (applying model-native query prefix when configured)."""
+        if not texts:
+            return np.zeros((0, self._dim), dtype=np.float32)
+        if self._query_prefix:
+            prefixed = [
+                (t if t.startswith(self._query_prefix) else self._query_prefix + t)
+                for t in texts
+            ]
+            return self.encode(prefixed)
+        return self.encode(texts)
 
     def encode(self, texts: Sequence[str]) -> np.ndarray:
         if not texts:
@@ -318,11 +370,19 @@ class HuggingFaceCPUEmbedder:
                 max_length=self._max_length,
                 return_tensors="pt",
             )
+            if self._device != "cpu":
+                enc = {k: v.to(self._device) for k, v in enc.items()}
             with torch.no_grad():
                 out = self._model(**enc)
-                token_emb = out.last_hidden_state  # [B, T, D]
-                mask = enc["attention_mask"].unsqueeze(-1).to(token_emb.dtype)
-                pooled = (token_emb * mask).sum(dim=1) / mask.sum(dim=1).clamp(min=1e-9)
+                token_emb = out.last_hidden_state.float()  # [B, T, D]
+                if self._pooling == "cls":
+                    pooled = token_emb[:, 0]
+                elif self._pooling == "last":
+                    seq_lens = enc["attention_mask"].sum(dim=1) - 1
+                    pooled = token_emb[torch.arange(token_emb.size(0), device=token_emb.device), seq_lens.clamp(min=0)]
+                else:
+                    mask = enc["attention_mask"].unsqueeze(-1).float()
+                    pooled = (token_emb * mask).sum(dim=1) / mask.sum(dim=1).clamp(min=1e-9)
                 arr = _l2_normalize_rows(pooled.cpu().numpy())
 
             with self._lock:
@@ -334,6 +394,98 @@ class HuggingFaceCPUEmbedder:
                         self._cache.popitem(last=False)
 
         return np.stack([r for r in results if r is not None], axis=0).astype(np.float32)
+
+
+class CrossEncoderReranker:
+    """Optional Stage-2 Cross-Encoder reranker (e.g. SinterReranker-22M or ms-marco-MiniLM).
+
+    Reads ``(query, candidate_memory)`` jointly with full token-to-token cross-attention
+    over Stage-1 Top-K candidates (~50–60 ms on 2 CPU threads for 15 candidates at 22M params).
+    """
+
+    def __init__(
+        self,
+        model_name_or_path: str,
+        *,
+        local_files_only: bool = False,
+        max_length: int = 256,
+        device: str = "cpu",
+        batch_size: int = 32,
+    ) -> None:
+        import torch
+        from transformers import AutoModelForSequenceClassification, AutoTokenizer
+
+        self._torch = torch
+        self._model_id = str(model_name_or_path)
+        self._max_length = int(max_length)
+        self._device = str(device)
+        self._batch_size = max(1, int(batch_size))
+        self._tokenizer = AutoTokenizer.from_pretrained(
+            self._model_id,
+            local_files_only=local_files_only,
+        )
+        self._model = AutoModelForSequenceClassification.from_pretrained(
+            self._model_id,
+            local_files_only=local_files_only,
+        )
+        self._model.eval()
+        self._model.to(self._device)
+        self._lock = threading.Lock()
+
+    @property
+    def name(self) -> str:
+        return self._model_id
+
+    def score(self, query: str, docs: Sequence[str]) -> list[float]:
+        """Return raw cross-encoder relevance logits for each document."""
+        doc_list = list(docs)
+        if not doc_list:
+            return []
+        torch = self._torch
+        out_scores: list[float] = []
+        with self._lock, torch.no_grad():
+            for i in range(0, len(doc_list), self._batch_size):
+                batch_docs = doc_list[i : i + self._batch_size]
+                enc = self._tokenizer(
+                    [query] * len(batch_docs),
+                    batch_docs,
+                    padding=True,
+                    truncation=True,
+                    max_length=self._max_length,
+                    return_tensors="pt",
+                )
+                if self._device != "cpu":
+                    enc = {k: v.to(self._device) for k, v in enc.items()}
+                logits = self._model(**enc).logits.float()
+                if logits.ndim == 2 and logits.shape[-1] == 1:
+                    vals = logits.squeeze(-1)
+                elif logits.ndim == 2:
+                    vals = logits[:, -1]
+                else:
+                    vals = logits.reshape(-1)
+                out_scores.extend(float(x) for x in vals.cpu().tolist())
+        return out_scores
+
+
+def build_optional_reranker(
+    model_name_or_path: str = "",
+    *,
+    local_files_only: bool = False,
+    device: str = "cpu",
+) -> CrossEncoderReranker | None:
+    """Instantiate a Stage-2 ``CrossEncoderReranker`` when configured, else return ``None``."""
+    raw = str(model_name_or_path or "").strip()
+    if not raw or raw.lower() in ("none", "off", "false", "disabled"):
+        return None
+    try:
+        return CrossEncoderReranker(raw, local_files_only=local_files_only, device=device)
+    except Exception:
+        if not local_files_only:
+            try:
+                return CrossEncoderReranker(raw, local_files_only=True, device=device)
+            except Exception:
+                return None
+        return None
 
 
 def build_default_embedder(
@@ -715,7 +867,11 @@ class SemanticSidecarRouter:
         with self._lock:
             entries = [self._compile_entry(ls) for ls in candidates]
 
-        q_vec = self.embedder.encode([q_text])[0] if q_text else np.zeros((self.embedder.dim,), dtype=np.float32)
+        if q_text:
+            enc_q_fn = getattr(self.embedder, "encode_queries", None)
+            q_vec = enc_q_fn([q_text])[0] if callable(enc_q_fn) else self.embedder.encode([q_text])[0]
+        else:
+            q_vec = np.zeros((self.embedder.dim,), dtype=np.float32)
 
         scores: dict[str, SemanticRouteScore] = {}
         pinned_hits: list[StoredLesson] = []
@@ -840,7 +996,11 @@ class SemanticSidecarRouter:
                 estimated_tokens=0,
             )
 
-        q_vec = self.embedder.encode([q_text])[0] if q_text else np.zeros((self.embedder.dim,), dtype=np.float32)
+        if q_text:
+            enc_q_fn = getattr(self.embedder, "encode_queries", None)
+            q_vec = enc_q_fn([q_text])[0] if callable(enc_q_fn) else self.embedder.encode([q_text])[0]
+        else:
+            q_vec = np.zeros((self.embedder.dim,), dtype=np.float32)
 
         # Explicit /skill-id or @skill-id escape hatch
         explicit_tokens = {m.group(1).lower() for m in _EXPLICIT_CMD_RE.finditer(q_text)}

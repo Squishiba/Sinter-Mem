@@ -127,8 +127,51 @@ def test_versioned_checkpoint_and_rollback() -> None:
         assert r.exact_anchors[0]["text"] == "Good memory"
 
 
+def test_sentence_subkeys_stemmed_bm25_rrf_and_fp16_roundtrip() -> None:
+    from universal_attn_memory.moe_weight_pad import split_memory_sentences
+
+    long_turn = (
+        "[8:18 pm on 6 July, 2023] Melanie: Glad you have support, Caroline! "
+        "Unconditional love is so important. Here is a pic of my family camping at Redwood Park."
+    )
+    sents = split_memory_sentences(long_turn)
+    assert len(sents) >= 2 and any("camping" in s.lower() and s.startswith("Melanie:") for s in sents)
+    assert split_memory_sentences("Short single fact.") == []
+
+    g = torch.Generator().manual_seed(7)
+    cfg = PadConfig(num_slots=1, canonical_dim=64, bank_hidden_dim=32)
+    pad = PersistentMoEWeightPad(cfg)
+    k_filler = _rand_unit(64, g)
+    k_camp = _rand_unit(64, g)
+    k_other = _rand_unit(64, g)
+    k_coffee = _rand_unit(64, g)
+    # Write a filler-heavy turn whose whole key is orthogonal to k_camp, but whose sub_key matches k_camp!
+    pad.write(k_filler, k_filler.unsqueeze(0), exact_fact_text=long_turn, sub_key_vecs=torch.stack([k_filler, k_camp]))
+    pad.write(k_other, k_other.unsqueeze(0), exact_fact_text="[9:00 am] Caroline: Researching adoption agencies today.")
+    pad.write(k_coffee, k_coffee.unsqueeze(0), exact_fact_text="[10:00 am] Melanie: Just grabbing coffee before work.")
+
+    with tempfile.TemporaryDirectory() as td:
+        store = VersionedPadCheckpointStore(td)
+        pad.save_checkpoint(store, tag="subkeys")
+        _, restored = PersistentMoEWeightPad.load_checkpoint(store)
+
+    # 1. Sentence sub-key surfaces the buried camping sentence + stemmed 'camped' -> 'camping'
+    r_camp = restored.read(k_camp, query_text="Where has Melanie camped?", reheat=False, exact_top_k=1, exact_min_cos=0.40)
+    assert len(r_camp.exact_anchors) == 1 and "Redwood Park" in r_camp.exact_anchors[0]["text"]
+
+    # 2. Stemmed BM25 matches 'research' -> 'Researching adoption agencies'
+    r_res = restored.read(k_other, query_text="What did Caroline research?", reheat=False, exact_top_k=1, exact_min_cos=0.40)
+    assert len(r_res.exact_anchors) == 1 and "adoption agencies" in r_res.exact_anchors[0]["text"]
+
+    # 3. Completely unrelated orthogonal query does not false-fire
+    k_idle = _rand_unit(64, g)
+    r_idle = restored.read(k_idle, query_text="quantum chromodynamics quarks", reheat=False, exact_top_k=2, exact_min_cos=0.52)
+    assert r_idle.exact_anchors == [], f"Idle query false-fired: {r_idle.exact_anchors}"
+
+
 if __name__ == "__main__":
     test_organic_spawn_recall_and_isolation()
     test_supersession_and_gradual_fade_with_reheating()
     test_versioned_checkpoint_and_rollback()
+    test_sentence_subkeys_stemmed_bm25_rrf_and_fp16_roundtrip()
     print("ALL moe_weight_pad CPU tests PASSED")

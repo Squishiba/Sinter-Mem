@@ -74,6 +74,7 @@ from .moe_weight_pad import (
     PadConfig,
     PadReadResult,
     PersistentMoEWeightPad,
+    split_memory_sentences,
 )
 from .sinter_codec import (
     CODEC_FORMAT,
@@ -185,6 +186,7 @@ from .scalable_index import (
 )
 from .semantic_router import (
     CallableEmbedder,
+    CrossEncoderReranker,
     HashNgramEmbedder,
     HuggingFaceCPUEmbedder,
     SemanticGateEntry,
@@ -193,6 +195,7 @@ from .semantic_router import (
     SemanticSidecarRouter,
     TextEmbedder,
     build_default_embedder,
+    build_optional_reranker,
 )
 from .serving_hook import (
     BUNDLE_FORMAT,
