@@ -543,6 +543,157 @@ def test_verify_cli_format_and_help() -> None:
     print("[PASS] test_verify_cli_format_and_help")
 
 
+def test_zero_invalidation_front_splice_snip_shift_and_deltanet_m_mask() -> None:
+    """Verify:
+    1. front_splice_onto_cache pins [0:pin_len], RoPE-shifts snapshot + tail keys exactly,
+       never mutates base_cache, and applies M * S_mem + S_chat (Mamba-2) & S_mem @ M + S_chat (DeltaNet).
+    2. snip_and_shift_cache pins [0:pin_len], drops [pin_len:drop_end], RoPE-shifts [drop_end:] left,
+       and leaves SSM states untouched.
+    3. update_deltanet_transition_mask + compose_deltanet_front_splice match sequential Gated DeltaNet
+       to FP32 precision (<1e-5) and cleanly mask superseded keys.
+    """
+    torch.manual_seed(13)
+    from universal_attn_memory import (
+        AssociativeTransitionTracker,
+        UnifiedStateSnapshot,
+        UnifiedStateSnapshotEngine,
+        apply_rope_key,
+        compose_deltanet_front_splice,
+        update_deltanet_transition_mask,
+    )
+
+    class _ToyRoPE:
+        def __init__(self, dim: int = 8) -> None:
+            inv = 1.0 / (10000.0 ** (torch.arange(0, dim, 2, dtype=torch.float32) / dim))
+            self.inv = inv
+
+        def __call__(self, x: torch.Tensor, pos: torch.Tensor):
+            freqs = pos.float().unsqueeze(-1) * self.inv.view(1, 1, -1)
+            emb = torch.cat([freqs, freqs], dim=-1)
+            return emb.cos(), emb.sin()
+
+    class _LayerSlot:
+        def __init__(self, k=None, v=None, rec=None, conv=None):
+            self.keys = k
+            self.values = v
+            self.recurrent_states = {0: rec} if rec is not None else None
+            self.conv_states = {0: conv} if conv is not None else None
+            self.cumulative_length = int(k.shape[2]) if isinstance(k, torch.Tensor) else 0
+
+    class _ToyCache:
+        def __init__(self, layers):
+            self.layers = layers
+            self._seen_tokens = layers[0].cumulative_length
+
+    class _ToyModel:
+        def __init__(self, rope):
+            self.model = types.SimpleNamespace(rotary_emb=rope)
+            self.config = None
+
+    rope = _ToyRoPE(dim=8)
+    model = _ToyModel(rope)
+    eng = UnifiedStateSnapshotEngine()
+
+    # Build base chat cache of length 10 at positions 0..9 with exact RoPE applied
+    raw_k_chat = torch.randn(1, 2, 10, 8)
+    v_chat = torch.randn(1, 2, 10, 8)
+    pos_chat = torch.arange(0, 10).unsqueeze(0)
+    k_chat_rot = apply_rope_key(raw_k_chat, *rope(raw_k_chat, pos_chat))
+    s_chat_mamba = torch.randn(1, 4, 6, 6)
+    conv_chat = torch.randn(1, 8, 3)
+    s_chat_delta = torch.randn(1, 2, 6, 6)
+
+    base_cache = _ToyCache([
+        _LayerSlot(k=k_chat_rot.clone(), v=v_chat.clone()),
+        _LayerSlot(rec=s_chat_mamba.clone(), conv=conv_chat.clone()),
+        _LayerSlot(rec=s_chat_delta.clone()),
+    ])
+
+    # Build independent memory snapshot of length 5 (bos_len=1, body=[1:5] -> 4 tokens)
+    raw_k_mem = torch.randn(1, 2, 5, 8)
+    v_mem = torch.randn(1, 2, 5, 8)
+    k_mem_rot = apply_rope_key(raw_k_mem, *rope(raw_k_mem, torch.arange(0, 5).unsqueeze(0)))
+    s_mem_mamba = torch.randn(1, 4, 6, 6)
+    s_mem_delta = torch.randn(1, 2, 6, 6)
+
+    snap = UnifiedStateSnapshot(
+        kv_layers={0: (k_mem_rot, v_mem)},
+        ssm_layers={
+            1: {"recurrent_state": s_mem_mamba, "a_bar": torch.full((1, 4, 1, 1), 0.7)},
+            2: {"recurrent_state": s_mem_delta},
+        },
+        layer_types={0: "full_attention", 1: "mamba2", 2: "deltanet"},
+        n_open=1,
+        n_close=0,
+        n_total=5,
+        bos_len=1,
+        lesson_id="M1",
+    )
+
+    # Track diagonal Mamba-2 mask & full square DeltaNet mask
+    tracker = AssociativeTransitionTracker()
+    m_mamba = torch.tensor([[[[0.25]], [[0.50]], [[0.75]], [[0.90]]]])  # [1, 4, 1, 1]
+    tracker.record_mamba2_decay(1, m_mamba)
+    k_step = torch.nn.functional.normalize(torch.randn(1, 2, 4, 6), dim=-1)
+    alpha_step = torch.full((1, 2, 4), 0.92)
+    beta_step = torch.full((1, 2, 4), 0.40)
+    tracker.record_deltanet_step(2, k_step, alpha_step, beta_step)
+
+    # 1. Front-splice after pin_len=3 (e.g. <BOS> + system prompt)!
+    spliced = eng.front_splice_onto_cache(
+        base_cache, [snap], model, pin_len=3, transition_masks=tracker.masks, device="cpu"
+    )
+    # base_cache must NOT be mutated!
+    assert base_cache.layers[0].keys.shape[2] == 10
+    assert spliced.layers[0].keys.shape[2] == 14  # 3 pinned + 4 mem + 7 tail
+
+    # Verify EXACT RoPE positions: [0:3] unchanged, [3:7] == mem[1:5] rotated to 3..6, [7:14] == chat[3:10] rotated to 7..13!
+    expected_mem_k = apply_rope_key(raw_k_mem[:, :, 1:5, :], *rope(raw_k_mem[:, :, 1:5, :], torch.arange(3, 7).unsqueeze(0)))
+    expected_tail_k = apply_rope_key(raw_k_chat[:, :, 3:10, :], *rope(raw_k_chat[:, :, 3:10, :], torch.arange(7, 14).unsqueeze(0)))
+    assert torch.allclose(spliced.layers[0].keys[:, :, :3, :], k_chat_rot[:, :, :3, :], atol=1e-5)
+    assert torch.allclose(spliced.layers[0].keys[:, :, 3:7, :], expected_mem_k, atol=1e-5)
+    assert torch.allclose(spliced.layers[0].keys[:, :, 7:14, :], expected_tail_k, atol=1e-5)
+
+    # Verify Mamba-2 diagonal splice (M * S_mem + S_chat) & live conv_state preserved!
+    expected_mamba = m_mamba * s_mem_mamba + s_chat_mamba
+    assert torch.allclose(spliced.layers[1].recurrent_states[0], expected_mamba, atol=1e-5)
+    assert torch.allclose(spliced.layers[1].conv_states[0], conv_chat, atol=1e-6)
+
+    # Verify DeltaNet matrix splice (S_mem @ M + S_chat)!
+    expected_delta = torch.matmul(s_mem_delta, tracker.masks[2]) + s_chat_delta
+    assert torch.allclose(spliced.layers[2].recurrent_states[0], expected_delta, atol=1e-5)
+
+    # 2. Snip & leftward RoPE shift: pin [0:3], drop [3:7] (4 toks), keep [7:10] shifted left to [3:6]!
+    snipped = eng.snip_and_shift_cache(base_cache, model, pin_len=3, drop_end=7, device="cpu")
+    assert base_cache.layers[0].keys.shape[2] == 10
+    assert snipped.layers[0].keys.shape[2] == 6
+    expected_left_k = apply_rope_key(raw_k_chat[:, :, 7:10, :], *rope(raw_k_chat[:, :, 7:10, :], torch.arange(3, 6).unsqueeze(0)))
+    assert torch.allclose(snipped.layers[0].keys[:, :, :3, :], k_chat_rot[:, :, :3, :], atol=1e-5)
+    assert torch.allclose(snipped.layers[0].keys[:, :, 3:6, :], expected_left_k, atol=1e-5)
+    # SSM layer untouched by Attention snip!
+    assert torch.allclose(snipped.layers[1].recurrent_states[0], s_chat_mamba, atol=1e-6)
+
+    # 3. Exact Gated DeltaNet sequential equivalence + supersession masking
+    H, D = 2, 8
+    k_a = torch.nn.functional.normalize(torch.randn(H, 1, D), dim=-1)
+    k_b = torch.nn.functional.normalize(torch.randn(H, 1, D), dim=-1)
+    k_b = torch.nn.functional.normalize(k_b - (k_b * k_a).sum(-1, keepdim=True) * k_a, dim=-1)
+    v_old = torch.nn.functional.normalize(torch.randn(H, 1, D), dim=-1)
+    v_new = torch.nn.functional.normalize(torch.randn(H, 1, D), dim=-1)
+    v_keep = torch.nn.functional.normalize(torch.randn(H, 1, D), dim=-1)
+    # Memory writes (k_a -> v_old) and (k_b -> v_keep)
+    s_mem = torch.bmm(v_old.transpose(1, 2), k_a) + torch.bmm(v_keep.transpose(1, 2), k_b)
+    # Chat overwrites k_a -> v_new (alpha=1, beta=1)
+    s_chat = torch.bmm(v_new.transpose(1, 2), k_a)
+    m_ov = update_deltanet_transition_mask(None, k_a, torch.ones(H, 1), torch.ones(H, 1))
+    s_composed = compose_deltanet_front_splice(s_mem, m_ov, s_chat)
+    read_a = torch.bmm(s_composed, k_a.transpose(1, 2)).squeeze(-1)
+    read_b = torch.bmm(s_composed, k_b.transpose(1, 2)).squeeze(-1)
+    assert torch.allclose(read_a, v_new.squeeze(1), atol=1e-5)
+    assert torch.allclose(read_b, v_keep.squeeze(1), atol=1e-5)
+    print("[PASS] test_zero_invalidation_front_splice_snip_shift_and_deltanet_m_mask")
+
+
 def main() -> None:
     test_model_fingerprint_determinism_and_sensitivity()
     test_detect_system_delimiters_all_families()
@@ -551,6 +702,7 @@ def main() -> None:
     test_invisible_warmup_manager()
     test_model_scope_migration_stores_engine_and_proxy()
     test_verify_cli_format_and_help()
+    test_zero_invalidation_front_splice_snip_shift_and_deltanet_m_mask()
     print("ALL test_state_snapshot.py CHECKS PASSED")
 
 

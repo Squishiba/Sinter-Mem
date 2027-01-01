@@ -331,6 +331,28 @@ def test_local_hf_host_snapshot_stacking_and_hotswap() -> None:
     res_b = sess.chat("What is Orion Vance dog named?")
     assert res_b.snapshots_stacked == 1
     assert model_b.last_past_len > 0
+
+    # Zero-invalidation persistent live cache + sliding-window snip/shift on local HF host!
+    sess_live = ContinuousSinterSession(
+        encoder=emb,
+        pad_config=PadConfig(num_slots=4, canonical_dim=64, max_banks=8),
+        session_config=ContinuousSessionConfig(
+            recent_window_turns=2,
+            recall_min_cos=0.20,
+            max_new_tokens=3,
+            zero_invalidation_live_cache=True,
+        ),
+    )
+    sess_live.remember("Orion Vance owns a dog named Nova.")
+    model_c = _FakeLM("HostModelC-3B")
+    tok_c = _FakeChatTok(implicit_sys=False)
+    sess_live.attach_host(model_c, tok_c, host_name="HostModelC-3B", device="cpu")
+    sess_live.chat("Turn 1: Orion Vance dog?")
+    sess_live.chat("Turn 2: weather check")
+    sess_live.chat("Turn 3: overflow triggers zero-invalidation snip and shift")
+    assert sess_live.live_cache_hits == 3, f"Expected 3 zero-invalidation live hits, got {sess_live.live_cache_hits}"
+    assert sess_live.live_cache_snips == 1, f"Expected 1 zero-invalidation sliding-window snip, got {sess_live.live_cache_snips}"
+    assert len(sess_live._live_turn_spans) == 2
     print("[PASS] test_local_hf_host_snapshot_stacking_and_hotswap")
 
 

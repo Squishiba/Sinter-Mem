@@ -49,9 +49,11 @@ from .moe_weight_pad import (
 )
 from .sinter_codec import EmbedderPadAdapter
 from .state_snapshot import (
+    AssociativeTransitionTracker,
     SystemDelimiters,
     UnifiedStateSnapshot,
     UnifiedStateSnapshotEngine,
+    clone_dynamic_cache,
     compute_model_fingerprint,
     content_sha256,
     detect_system_delimiters,
@@ -90,6 +92,8 @@ class ContinuousSessionConfig:
     stitch_top_neighbors: int = 2
     # Generation defaults for local HF PyTorch hosts
     max_new_tokens: int = 128
+    # Zero-invalidation persistent live KV + SSM cache (front-splice + M-mask + snip/shift)
+    zero_invalidation_live_cache: bool = True
     # Checkpoint autosave cadence (0 = manual save only)
     autosave_every_turns: int = 0
 
@@ -262,6 +266,26 @@ class ContinuousSinterSession:
         # Per-host native snapshot cache: (model_fingerprint, anchor_id, content_sha256) -> UnifiedStateSnapshot
         self._snap_cache: dict[tuple[str, str, str], UnifiedStateSnapshot] = {}
 
+        # Zero-invalidation persistent live chat cache (memory-free base KV + SSM + associative M-mask)
+        self._live_chat_cache: Any = None
+        self._live_pin_len: int = 0
+        self._live_turn_spans: list[int] = []
+        self._live_messages: list[dict[str, str]] = []
+        self._live_token_ids: list[int] = []
+        self._live_transition_tracker = AssociativeTransitionTracker()
+        self.live_cache_hits: int = 0
+        self.live_cache_snips: int = 0
+
+    def reset_live_cache(self) -> None:
+        """Reset the persistent zero-invalidation live chat cache and M-mask tracker."""
+        self._live_chat_cache = None
+        self._live_pin_len = 0
+        self._live_turn_spans = []
+        self._live_messages = []
+        self._live_token_ids = []
+        self._live_transition_tracker.detach()
+        self._live_transition_tracker.reset()
+
     @classmethod
     def open(
         cls,
@@ -372,6 +396,7 @@ class ContinuousSinterSession:
     ) -> HostWarmupReport:
         """Attach or hot-swap a local PyTorch/HF model and warm up native all-layer snapshots."""
         t0 = time.perf_counter()
+        self.reset_live_cache()
         self._custom_generate_fn = None
         self._model = model
         self._tokenizer = tokenizer
@@ -417,6 +442,7 @@ class ContinuousSinterSession:
         host_name: str = "callable-host",
     ) -> None:
         """Attach a custom or remote text-generation callable ``(recalled_memories, history_msgs, user_msg) -> reply``."""
+        self.reset_live_cache()
         self._model = None
         self._tokenizer = None
         self._host_delims = None
@@ -426,6 +452,7 @@ class ContinuousSinterSession:
 
     def detach_host(self) -> None:
         """Detach active model while keeping the portable lived weight-pad intact."""
+        self.reset_live_cache()
         self._model = None
         self._tokenizer = None
         self._host_delims = None
@@ -711,11 +738,14 @@ class ContinuousSinterSession:
         """Gradually migrate oldest rolling-window turn into ``M_theta`` (zero compaction cliffs)."""
         if not self.cfg.graduate_old_turns:
             if len(self.recent_turns) > self.cfg.recent_window_turns:
-                self.recent_turns = self.recent_turns[-self.cfg.recent_window_turns :]
+                while len(self.recent_turns) > self.cfg.recent_window_turns:
+                    self.recent_turns.pop(0)
+                    self._snip_oldest_live_turn()
             return None
         if len(self.recent_turns) <= self.cfg.recent_window_turns:
             return None
         oldest = self.recent_turns.pop(0)
+        self._snip_oldest_live_turn()
         u_txt = str(oldest.get("user", ""))
         a_txt = str(oldest.get("assistant", ""))
         if self.distill_turn_fn is not None:
@@ -731,6 +761,234 @@ class ContinuousSinterSession:
             advance_turn=False,
         )
         return {"text": grad_text, "origin_turn": int(oldest.get("turn", 0)), "anchor_id": info.get("anchor_id")}
+
+    def _encode_chat_ids(self, messages: list[dict[str, str]], *, add_generation_prompt: bool) -> list[int] | None:
+        tok = self._tokenizer
+        apply_fn = getattr(tok, "apply_chat_template", None)
+        if callable(apply_fn):
+            try:
+                return _as_int_list(apply_fn(messages, tokenize=True, add_generation_prompt=add_generation_prompt))
+            except Exception:
+                return None
+        rendered = "\n".join(f"{m['role'].capitalize()}: {m['content']}" for m in messages)
+        if add_generation_prompt:
+            rendered += "\nAssistant:"
+        return _as_int_list(tok.encode(rendered, add_special_tokens=True))
+
+    @torch.no_grad()
+    def _ensure_live_chat_cache(self) -> bool:
+        """Lazily initialize the memory-free persistent base KV/SSM cache for the attached host."""
+        if self._model is None or self._tokenizer is None:
+            return False
+        if self._live_chat_cache is not None:
+            return True
+        if self.recent_turns:
+            # Session reopened with existing text recent_turns: prefill system + recent turns once.
+            base_msgs: list[dict[str, str]] = []
+            if self.cfg.system_prompt.strip():
+                base_msgs.append({"role": "system", "content": self.cfg.system_prompt.strip()})
+            sys_ids = self._encode_chat_ids(base_msgs, add_generation_prompt=False) if base_msgs else None
+            pin_len = len(sys_ids) if sys_ids else max(1, self._host_delims.bos_len if self._host_delims else 1)
+            cur_msgs = list(base_msgs)
+            cur_ids = list(sys_ids) if sys_ids else []
+            spans: list[int] = []
+            for ex in self.recent_turns:
+                nxt_msgs = cur_msgs + [
+                    {"role": "user", "content": str(ex["user"])},
+                    {"role": "assistant", "content": str(ex["assistant"])},
+                ]
+                nxt_ids = self._encode_chat_ids(nxt_msgs, add_generation_prompt=False)
+                if nxt_ids is None or (cur_ids and nxt_ids[: len(cur_ids)] != cur_ids):
+                    return False
+                spans.append(len(nxt_ids) - (len(cur_ids) if cur_ids else pin_len))
+                cur_msgs = nxt_msgs
+                cur_ids = nxt_ids
+            if not cur_ids:
+                return False
+            dev = self._host_device
+            # Prefill pinned prefix first (M-mask starts tracking ONLY after pin_len!), then turns!
+            inp_pin = torch.tensor([cur_ids[:pin_len]], dtype=torch.long, device=dev)
+            out_pin = self._model(
+                input_ids=inp_pin,
+                attention_mask=torch.ones((1, pin_len), dtype=torch.long, device=dev),
+                cache_position=torch.arange(0, pin_len, dtype=torch.long, device=dev),
+                use_cache=True,
+            )
+            cache = out_pin.past_key_values
+            if len(cur_ids) > pin_len:
+                tail = cur_ids[pin_len:]
+                with self._live_transition_tracker.track(self._model):
+                    out_t = self._model(
+                        input_ids=torch.tensor([tail], dtype=torch.long, device=dev),
+                        attention_mask=torch.ones((1, len(cur_ids)), dtype=torch.long, device=dev),
+                        past_key_values=cache,
+                        cache_position=torch.arange(pin_len, len(cur_ids), dtype=torch.long, device=dev),
+                        use_cache=True,
+                    )
+                    cache = out_t.past_key_values
+            self._live_chat_cache = cache
+            self._live_pin_len = pin_len
+            self._live_turn_spans = spans
+            self._live_messages = cur_msgs
+            self._live_token_ids = cur_ids
+            return True
+
+        # Fresh session: prefill pinned [system_prompt] once.
+        if not self.cfg.system_prompt.strip():
+            return False
+        sys_msgs = [{"role": "system", "content": self.cfg.system_prompt.strip()}]
+        sys_ids = self._encode_chat_ids(sys_msgs, add_generation_prompt=False)
+        if not sys_ids:
+            return False
+        dev = self._host_device
+        out = self._model(
+            input_ids=torch.tensor([sys_ids], dtype=torch.long, device=dev),
+            attention_mask=torch.ones((1, len(sys_ids)), dtype=torch.long, device=dev),
+            cache_position=torch.arange(0, len(sys_ids), dtype=torch.long, device=dev),
+            use_cache=True,
+        )
+        self._live_chat_cache = out.past_key_values
+        self._live_pin_len = len(sys_ids)
+        self._live_turn_spans = []
+        self._live_messages = sys_msgs
+        self._live_token_ids = list(sys_ids)
+        self._live_transition_tracker.reset()
+        return True
+
+    def _snip_oldest_live_turn(self) -> None:
+        """Zero-invalidation sliding-window trim of the oldest turn out of ``_live_chat_cache``."""
+        if self._live_chat_cache is None or not self._live_turn_spans or self._model is None:
+            return
+        drop_toks = self._live_turn_spans.pop(0)
+        if drop_toks <= 0:
+            return
+        self._live_chat_cache = self.snap_engine.snip_and_shift_cache(
+            self._live_chat_cache,
+            self._model,
+            pin_len=self._live_pin_len,
+            drop_end=self._live_pin_len + drop_toks,
+            device=self._host_device,
+        )
+        # Drop the oldest user+assistant pair after any leading system message
+        start_idx = 1 if (self._live_messages and self._live_messages[0].get("role") == "system") else 0
+        if len(self._live_messages) >= start_idx + 2:
+            self._live_messages = self._live_messages[:start_idx] + self._live_messages[start_idx + 2 :]
+            new_ids = self._encode_chat_ids(self._live_messages, add_generation_prompt=False)
+            if new_ids is not None and len(new_ids) == self.snap_engine._get_base_attn_len(self._live_chat_cache):
+                self._live_token_ids = new_ids
+            else:
+                # Re-sync token IDs cleanly if template boundary differs
+                self._live_token_ids = self._live_token_ids[: self._live_pin_len] + self._live_token_ids[self._live_pin_len + drop_toks :]
+        self.live_cache_snips += 1
+
+    @torch.no_grad()
+    def _generate_local_hf_live(
+        self,
+        active_snaps: list[UnifiedStateSnapshot],
+        user_message: str,
+        *,
+        max_new_tokens: int,
+        record_turn: bool,
+    ) -> str | None:
+        """Zero-invalidation generation: front-splice snapshots onto live cache -> prefill ONLY new user turn."""
+        if not self._ensure_live_chat_cache():
+            return None
+        model = self._model
+        tok = self._tokenizer
+        dev = self._host_device
+
+        q_msgs = self._live_messages + [{"role": "user", "content": user_message}]
+        full_q_ids = self._encode_chat_ids(q_msgs, add_generation_prompt=True)
+        if full_q_ids is None or len(full_q_ids) <= len(self._live_token_ids):
+            return None
+        if full_q_ids[: len(self._live_token_ids)] != self._live_token_ids:
+            return None
+        q_tail_ids = full_q_ids[len(self._live_token_ids) :]
+
+        # Build ephemeral branch in <1 ms via zero-invalidation front-splice (0% chat recompute!)
+        if active_snaps:
+            branch_cache = self.snap_engine.front_splice_onto_cache(
+                self._live_chat_cache,
+                active_snaps,
+                model,
+                pin_len=self._live_pin_len,
+                transition_masks=self._live_transition_tracker.masks,
+                device=dev,
+            )
+        else:
+            branch_cache = clone_dynamic_cache(self._live_chat_cache, getattr(model, "config", None), device=dev)
+        past_len = self.snap_engine._get_base_attn_len(branch_cache)
+
+        inp = torch.tensor([q_tail_ids], dtype=torch.long, device=dev)
+        attn_mask = torch.ones((1, past_len + len(q_tail_ids)), dtype=torch.long, device=dev)
+        cache_pos = torch.arange(past_len, past_len + len(q_tail_ids), dtype=torch.long, device=dev)
+
+        out = model(
+            input_ids=inp,
+            attention_mask=attn_mask,
+            past_key_values=branch_cache,
+            cache_position=cache_pos,
+            use_cache=True,
+        )
+        pkv = out.past_key_values
+        next_tok = int(out.logits[0, -1].argmax().item())
+
+        raw_eos = getattr(tok, "eos_token_id", None)
+        if isinstance(raw_eos, int):
+            eos_ids = {raw_eos}
+        elif isinstance(raw_eos, (list, tuple, set)):
+            eos_ids = {int(x) for x in raw_eos}
+        else:
+            eos_ids = set()
+        pad_id = getattr(tok, "pad_token_id", None)
+        gen_ids: list[int] = []
+        cur_pos = past_len + len(q_tail_ids)
+
+        for _ in range(int(max_new_tokens)):
+            if next_tok in eos_ids or (pad_id is not None and next_tok == int(pad_id)):
+                break
+            gen_ids.append(next_tok)
+            step_in = torch.tensor([[next_tok]], dtype=torch.long, device=dev)
+            cur_mask = torch.ones((1, cur_pos + 1), dtype=torch.long, device=dev)
+            step_pos = torch.tensor([cur_pos], dtype=torch.long, device=dev)
+            out = model(
+                input_ids=step_in,
+                attention_mask=cur_mask,
+                past_key_values=pkv,
+                cache_position=step_pos,
+                use_cache=True,
+            )
+            pkv = out.past_key_values
+            next_tok = int(out.logits[0, -1].argmax().item())
+            cur_pos += 1
+
+        reply = str(tok.decode(gen_ids, skip_special_tokens=True)).strip()
+        self.live_cache_hits += 1
+
+        # Advance the pure (memory-free) live chat cache by ONLY the new turn while tracking M_l!
+        if record_turn:
+            done_msgs = q_msgs + [{"role": "assistant", "content": reply}]
+            full_done_ids = self._encode_chat_ids(done_msgs, add_generation_prompt=False)
+            if full_done_ids is not None and full_done_ids[: len(self._live_token_ids)] == self._live_token_ids:
+                turn_delta = full_done_ids[len(self._live_token_ids) :]
+                if turn_delta:
+                    base_past = self.snap_engine._get_base_attn_len(self._live_chat_cache)
+                    with self._live_transition_tracker.track(model):
+                        adv = model(
+                            input_ids=torch.tensor([turn_delta], dtype=torch.long, device=dev),
+                            attention_mask=torch.ones((1, base_past + len(turn_delta)), dtype=torch.long, device=dev),
+                            past_key_values=self._live_chat_cache,
+                            cache_position=torch.arange(base_past, base_past + len(turn_delta), dtype=torch.long, device=dev),
+                            use_cache=True,
+                        )
+                        self._live_chat_cache = adv.past_key_values
+                    self._live_turn_spans.append(len(turn_delta))
+                    self._live_messages = done_msgs
+                    self._live_token_ids = full_done_ids
+            else:
+                self.reset_live_cache()
+
+        return reply
 
     @torch.no_grad()
     def _generate_local_hf(
@@ -859,11 +1117,23 @@ class ContinuousSinterSession:
                             active_snaps.append(snap)
                             seen_snap_ids.add(str(aid))
             snaps_stacked = len(active_snaps)
-            reply = self._generate_local_hf(
-                active_snaps,
-                history_msgs,
-                max_new_tokens=self.cfg.max_new_tokens if max_new_tokens is None else int(max_new_tokens),
-            )
+            eff_max_new = self.cfg.max_new_tokens if max_new_tokens is None else int(max_new_tokens)
+            live_reply: str | None = None
+            if self.cfg.zero_invalidation_live_cache:
+                live_reply = self._generate_local_hf_live(
+                    active_snaps,
+                    user_message,
+                    max_new_tokens=eff_max_new,
+                    record_turn=record_turn,
+                )
+            if live_reply is not None:
+                reply = live_reply
+            else:
+                reply = self._generate_local_hf(
+                    active_snaps,
+                    history_msgs,
+                    max_new_tokens=eff_max_new,
+                )
         else:
             assert self._custom_generate_fn is not None
             recalled_texts: list[str] = []
@@ -929,6 +1199,7 @@ class ContinuousSinterSession:
         rec, loaded_pad = PersistentMoEWeightPad.load_checkpoint(self.store, version=version, device=self.device)
         self.pad = loaded_pad
         self._load_window_sidecar(rec.version)
+        self.reset_live_cache()
         if warmup_host and self._model is not None:
             for anc in self.pad.exact_anchors:
                 self.pad._normalize_anchor_fields(anc)

@@ -229,6 +229,7 @@ from .skills import (
     parse_skill_md,
 )
 from .state_snapshot import (
+    AssociativeTransitionTracker,
     InvisibleWarmupManager,
     ModelFingerprint,
     SystemDelimiters,
@@ -237,12 +238,14 @@ from .state_snapshot import (
     WarmupStatus,
     apply_rope_key,
     clone_dynamic_cache,
+    compose_deltanet_front_splice,
     compute_model_fingerprint,
     content_sha256,
     detect_system_delimiters,
     fingerprint_from_model_name,
     rotate_half,
     shift_key_forward,
+    update_deltanet_transition_mask,
 )
 from .vault import (
     EncryptedLessonStore,
@@ -421,10 +424,13 @@ __all__ = [
     "discover_hf_layers",
     "dump_example_toml",
     "dump_skill_md",
+    "AssociativeTransitionTracker",
     "EngramConfig",
     "MemoryEngramTable",
+    "compose_deltanet_front_splice",
     "export_sinter_bin",
     "extract_engram_ngrams",
+    "update_deltanet_transition_mask",
     "extract_latest_turn_windows",
     "extract_prompt_feature",
     "extract_window_features",

@@ -17,6 +17,7 @@ Key invariants:
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import copy
 from dataclasses import dataclass, field
 import hashlib
@@ -686,6 +687,163 @@ def _compute_mamba2_log_decay_from_input(mixer: Any, hidden_states: torch.Tensor
         return None
 
 
+def update_deltanet_transition_mask(
+    m_prev: torch.Tensor | None,
+    k: torch.Tensor,
+    alpha: torch.Tensor,
+    beta: torch.Tensor,
+) -> torch.Tensor:
+    """Exact O(1)-memory Gated DeltaNet cumulative transition matrix update.
+
+    Tracks ``M = prod_t [alpha_t * (I - beta_t * k_t k_t^T)]`` in FP32 so any
+    pre-computed memory state ``S_mem`` can later be front-spliced into the
+    past via ``S_new = S_mem @ M + S_chat`` with zero recomputation and
+    automatic supersession masking of overwritten keys.
+
+    Args:
+        m_prev: Previous transition matrix ``[B?, H, Dk, Dk]`` or ``None`` (starts at ``I``).
+        k: Normalized DeltaNet keys ``[H, T, Dk]`` or ``[B, H, T, Dk]``.
+        alpha: Per-step decay gates ``[H, T]`` or ``[B, H, T]``.
+        beta: Per-step write gates ``[H, T]`` or ``[B, H, T]``.
+    """
+    squeeze_b = False
+    if k.ndim == 3:
+        k = k.unsqueeze(0)
+        alpha = alpha.unsqueeze(0)
+        beta = beta.unsqueeze(0)
+        squeeze_b = True
+    bsz, n_heads, seq_len, dk = k.shape
+    dev = k.device
+    if m_prev is None:
+        m = torch.eye(dk, device=dev, dtype=torch.float32).view(1, 1, dk, dk).expand(bsz, n_heads, -1, -1).clone()
+    else:
+        m = m_prev.to(device=dev, dtype=torch.float32)
+        if m.ndim == 3:
+            m = m.unsqueeze(0)
+        m = m.clone()
+
+    kf = k.float()
+    af = alpha.float()
+    bf = beta.float()
+    for t in range(seq_len):
+        kt = kf[:, :, t, :]  # [B, H, Dk]
+        at = af[:, :, t].unsqueeze(-1).unsqueeze(-1)  # [B, H, 1, 1]
+        bt = bf[:, :, t].unsqueeze(-1).unsqueeze(-1)  # [B, H, 1, 1]
+        mk = torch.matmul(m, kt.unsqueeze(-1))  # [B, H, Dk, 1]
+        m = at * (m - bt * torch.matmul(mk, kt.unsqueeze(-2)))
+    return m.squeeze(0) if squeeze_b else m
+
+
+def compose_deltanet_front_splice(
+    s_mem: torch.Tensor,
+    m_chat: torch.Tensor | None,
+    s_chat: torch.Tensor,
+) -> torch.Tensor:
+    """Front-splice a pre-computed DeltaNet/SSM memory state into the past of ``s_chat``.
+
+    Supports both diagonal Mamba-2 masks (``M * S_mem + S_chat``) and full
+    Gated DeltaNet transition matrices (``S_mem @ M + S_chat``).
+    """
+    sm = s_mem.float()
+    sc = s_chat.float()
+    if m_chat is None:
+        return (sm + sc).to(dtype=s_chat.dtype)
+    m = m_chat.to(device=sc.device, dtype=torch.float32)
+    # Full square transition matrix [..., Dk, Dk] matching last dim of S [..., Dv, Dk]
+    if m.ndim >= 2 and m.shape[-1] == sm.shape[-1] and m.shape[-2] == sm.shape[-1] and m.shape[-1] > 1:
+        while m.ndim < sm.ndim:
+            m = m.unsqueeze(0)
+        out = torch.matmul(sm, m) + sc
+    else:
+        while m.ndim < sm.ndim:
+            m = m.unsqueeze(-1)
+        out = m * sm + sc
+    return out.to(dtype=s_chat.dtype)
+
+
+class AssociativeTransitionTracker:
+    """O(1)-memory inference-time tracker for hybrid Mamba-2 / Gated DeltaNet transition masks ``M``.
+
+    Attach around live chat prefill/decode forward passes to accumulate exact
+    cumulative decay/erasure masks ``M_l`` per recurrent layer. Pre-computed
+    memory snapshots can then be front-spliced into the live cache in <1 ms
+    via ``UnifiedStateSnapshotEngine.front_splice_onto_cache(..., transition_masks=tracker.masks)``
+    with 0% chat cache invalidation!
+    """
+
+    def __init__(self) -> None:
+        self.masks: dict[int, torch.Tensor] = {}
+        self._hooks: list[Any] = []
+        self._recording: bool = False
+
+    def reset(self) -> None:
+        """Clear accumulated transition masks (call when starting a fresh conversation)."""
+        self.masks.clear()
+
+    def record_mamba2_decay(self, layer_idx: int, m_chunk: torch.Tensor) -> None:
+        """Multiply a new diagonal Mamba-2 decay chunk into ``masks[layer_idx]``."""
+        mc = m_chunk.detach().cpu().float()
+        prev = self.masks.get(int(layer_idx))
+        self.masks[int(layer_idx)] = mc if prev is None else (prev * mc)
+
+    def record_deltanet_step(
+        self,
+        layer_idx: int,
+        k: torch.Tensor,
+        alpha: torch.Tensor,
+        beta: torch.Tensor,
+    ) -> None:
+        """Update a Gated DeltaNet square transition matrix ``masks[layer_idx]``."""
+        prev = self.masks.get(int(layer_idx))
+        updated = update_deltanet_transition_mask(prev, k.detach(), alpha.detach(), beta.detach())
+        self.masks[int(layer_idx)] = updated.detach().cpu()
+
+    def attach(self, model: Any) -> int:
+        """Register lightweight pre-hooks on all Mamba-2 mixers in ``model``."""
+        self.detach()
+        layers = _discover_model_layers(model)
+        count = 0
+        for lid, layer_mod in enumerate(layers):
+            mixer = getattr(layer_mod, "mixer", None)
+            if mixer is not None and _is_mamba2_mixer(mixer):
+                def _make_hook(layer_idx: int, mx: Any):
+                    def _pre_hook(_mod: Any, args: tuple[Any, ...]):
+                        if self._recording and args and isinstance(args[0], torch.Tensor):
+                            ab = _compute_mamba2_log_decay_from_input(mx, args[0])
+                            if ab is not None:
+                                self.record_mamba2_decay(layer_idx, ab)
+                        return None
+                    return _pre_hook
+                self._hooks.append(mixer.register_forward_pre_hook(_make_hook(lid, mixer)))
+                count += 1
+        return count
+
+    def detach(self) -> None:
+        for h in self._hooks:
+            try:
+                h.remove()
+            except Exception:
+                pass
+        self._hooks.clear()
+        self._recording = False
+
+    @contextmanager
+    def track(self, model: Any | None = None):
+        """Context manager enabling transition-mask accumulation during a forward pass."""
+        auto_attached = False
+        if model is not None and not self._hooks:
+            self.attach(model)
+            auto_attached = True
+        prev = self._recording
+        self._recording = True
+        try:
+            yield self
+        finally:
+            self._recording = prev
+            if auto_attached:
+                self.detach()
+
+
 class UnifiedStateSnapshotEngine:
     """Captures and ephemerally stacks unified Attention KV + Mamba-2 SSM snapshots."""
 
@@ -931,6 +1089,232 @@ class UnifiedStateSnapshotEngine:
 
             t_cur += (end - start)
 
+        return out
+
+    def _set_cache_attn_len(self, cache: Any, new_len: int) -> None:
+        if cache is None:
+            return
+        for attr in ("_seen_tokens", "seen_tokens"):
+            if hasattr(cache, attr):
+                try:
+                    setattr(cache, attr, int(new_len))
+                except Exception:
+                    pass
+        if hasattr(cache, "layers"):
+            for layer_obj in cache.layers:
+                if hasattr(layer_obj, "cumulative_length") and isinstance(getattr(layer_obj, "cumulative_length", None), int):
+                    k = getattr(layer_obj, "keys", None)
+                    if isinstance(k, torch.Tensor) and k.numel() > 0:
+                        layer_obj.cumulative_length = int(k.shape[2])
+
+    def front_splice_onto_cache(
+        self,
+        base_cache: Any,
+        snapshots: Sequence[UnifiedStateSnapshot],
+        model: Any,
+        *,
+        pin_len: int = 1,
+        transition_masks: dict[int, torch.Tensor] | None = None,
+        device: str | torch.device | None = None,
+    ) -> Any:
+        """Zero-invalidation front-splice of pre-computed snapshots into a live chat cache.
+
+        NEVER mutates ``base_cache``:
+        - **Attention layers:** keeps ``[0:pin_len]`` (e.g. ``<BOS>`` or ``<BOS>+system``)
+          pinned at position 0, inserts snapshot bodies right after ``pin_len`` with exact
+          RoPE positioning, and RoPE-shifts ``base_cache[pin_len:]`` forward by ``+inserted_len``.
+        - **Mamba-2 / Gated DeltaNet layers:** composes ``snapshots`` into ``S_mem`` and
+          blends into the past of ``base_cache`` via ``compose_deltanet_front_splice(S_mem, M, S_chat)``
+          (diagonal ``M * S_mem + S_chat`` for Mamba-2 or matrix ``S_mem @ M + S_chat`` for DeltaNet)
+          while preserving ``base_cache``'s live ``conv_state``.
+        """
+        if not snapshots:
+            return clone_dynamic_cache(base_cache, getattr(model, "config", None), device=device)
+        if base_cache is None or self._get_base_attn_len(base_cache) == 0:
+            return self.stack_onto_cache(base_cache, snapshots, model, device=device)
+
+        dev = torch.device(device) if device is not None else None
+        if dev is None:
+            try:
+                dev = next(model.parameters()).device
+            except (StopIteration, AttributeError):
+                dev = torch.device("cpu")
+
+        text_cfg = _unwrap_text_config(getattr(model, "config", None))
+        out = clone_dynamic_cache(base_cache, text_cfg, device=dev)
+        rotary_emb = _discover_rotary_emb(model)
+        base_len = self._get_base_attn_len(out)
+        eff_pin = max(0, min(int(pin_len), base_len))
+        n_snaps = len(snapshots)
+
+        # 1. Attention layers: [0:eff_pin] + RoPE(snap bodies) + RoPE(base[eff_pin:], +inserted_len)
+        all_kv_lids: set[int] = set()
+        for snap in snapshots:
+            all_kv_lids.update(snap.kv_layers.keys())
+        new_attn_len = base_len
+
+        for lid in sorted(all_kv_lids):
+            if not hasattr(out, "layers") or lid >= len(out.layers):
+                continue
+            target_layer = out.layers[lid]
+            old_k = getattr(target_layer, "keys", None)
+            old_v = getattr(target_layer, "values", None)
+            if not (isinstance(old_k, torch.Tensor) and isinstance(old_v, torch.Tensor) and old_k.numel() > 0):
+                continue
+            l_base = int(old_k.shape[2])
+            l_pin = min(eff_pin, l_base)
+            k_parts = [old_k[:, :, :l_pin, :]] if l_pin > 0 else []
+            v_parts = [old_v[:, :, :l_pin, :]] if l_pin > 0 else []
+            cur_pos = l_pin
+
+            for j, snap in enumerate(snapshots):
+                kv_pair = snap.kv_layers.get(lid)
+                if kv_pair is None:
+                    continue
+                k_cpu, v_cpu = kv_pair
+                start = snap.bos_len if j == 0 else snap.n_open
+                end = snap.n_total if j == n_snaps - 1 else (snap.n_total - snap.n_close)
+                if end <= start:
+                    start = min(snap.bos_len, int(k_cpu.shape[2]))
+                    end = int(k_cpu.shape[2])
+                if end <= start:
+                    continue
+                k_sl = k_cpu[:, :, start:end, :].to(device=dev, dtype=old_k.dtype)
+                v_sl = v_cpu[:, :, start:end, :].to(device=dev, dtype=old_v.dtype)
+                delta_s = cur_pos - start
+                if delta_s != 0:
+                    k_sl = shift_key_forward(
+                        k_sl,
+                        delta_s,
+                        rotary_emb,
+                        start_pos=start,
+                        layer_type=snap.layer_types.get(lid),
+                    )
+                k_parts.append(k_sl)
+                v_parts.append(v_sl)
+                cur_pos += int(k_sl.shape[2])
+
+            if l_pin < l_base:
+                delta_tail = cur_pos - l_pin
+                k_tail = old_k[:, :, l_pin:, :]
+                if delta_tail != 0:
+                    k_tail = shift_key_forward(
+                        k_tail,
+                        delta_tail,
+                        rotary_emb,
+                        start_pos=l_pin,
+                        layer_type=snapshots[0].layer_types.get(lid),
+                    )
+                k_parts.append(k_tail)
+                v_parts.append(old_v[:, :, l_pin:, :])
+
+            target_layer.keys = torch.cat(k_parts, dim=2)
+            target_layer.values = torch.cat(v_parts, dim=2)
+            new_attn_len = max(new_attn_len, int(target_layer.keys.shape[2]))
+
+        # 2. Hybrid Mamba-2 / Gated DeltaNet layers: compose S_mem sequentially, then S_out = compose(S_mem, M, S_chat)
+        all_ssm_lids: set[int] = set()
+        for snap in snapshots:
+            all_ssm_lids.update(snap.ssm_layers.keys())
+        for lid in sorted(all_ssm_lids):
+            if not hasattr(out, "layers") or lid >= len(out.layers):
+                continue
+            target_layer = out.layers[lid]
+            rec_attr = "recurrent_states" if hasattr(target_layer, "recurrent_states") else "recurrent_state"
+            raw_rec = getattr(target_layer, rec_attr, None)
+            is_dict_rec = isinstance(raw_rec, dict)
+            s_chat = raw_rec.get(0) if is_dict_rec else raw_rec
+            if not (isinstance(s_chat, torch.Tensor) and s_chat.numel() > 0):
+                continue
+
+            s_mem_acc: torch.Tensor | None = None
+            for snap in snapshots:
+                ssm_d = snap.ssm_layers.get(lid)
+                if ssm_d is None:
+                    continue
+                sm = snap.reconstruct_ssm_state(lid, dtype=torch.float32).to(device=dev)
+                if s_mem_acc is None:
+                    s_mem_acc = sm
+                else:
+                    a_bar = ssm_d.get("a_bar")
+                    if a_bar is not None:
+                        ab = a_bar.to(device=dev, dtype=torch.float32)
+                        while ab.ndim < s_mem_acc.ndim:
+                            ab = ab.unsqueeze(-1)
+                        s_mem_acc = ab * s_mem_acc + sm
+                    else:
+                        s_mem_acc = s_mem_acc + sm
+            if s_mem_acc is None:
+                continue
+
+            m_mask = transition_masks.get(lid) if transition_masks else None
+            s_out = compose_deltanet_front_splice(s_mem_acc, m_mask, s_chat)
+            if is_dict_rec:
+                raw_rec[0] = s_out
+            else:
+                setattr(target_layer, rec_attr, s_out)
+
+        self._set_cache_attn_len(out, new_attn_len)
+        return out
+
+    def snip_and_shift_cache(
+        self,
+        base_cache: Any,
+        model: Any,
+        *,
+        pin_len: int = 1,
+        drop_end: int = 1,
+        device: str | torch.device | None = None,
+    ) -> Any:
+        """Zero-invalidation sliding-window trim: pin ``[0:pin_len]``, drop ``[pin_len:drop_end]``,
+        and RoPE-shift ``[drop_end:]`` leftward by ``-(drop_end - pin_len)``.
+
+        SSM / DeltaNet recurrent layers are left untouched (already O(1) memory with built-in decay).
+        """
+        if base_cache is None:
+            return None
+        dev = torch.device(device) if device is not None else None
+        text_cfg = _unwrap_text_config(getattr(model, "config", None))
+        out = clone_dynamic_cache(base_cache, text_cfg, device=dev)
+        base_len = self._get_base_attn_len(out)
+        eff_pin = max(0, min(int(pin_len), base_len))
+        eff_drop_end = max(eff_pin, min(int(drop_end), base_len))
+        drop_len = eff_drop_end - eff_pin
+        if drop_len <= 0:
+            return out
+
+        rotary_emb = _discover_rotary_emb(model)
+        new_attn_len = base_len - drop_len
+        if hasattr(out, "layers"):
+            for layer_obj in out.layers:
+                old_k = getattr(layer_obj, "keys", None)
+                old_v = getattr(layer_obj, "values", None)
+                if not (isinstance(old_k, torch.Tensor) and isinstance(old_v, torch.Tensor) and old_k.numel() > 0):
+                    continue
+                l_base = int(old_k.shape[2])
+                l_pin = min(eff_pin, l_base)
+                l_drop_end = max(l_pin, min(eff_drop_end, l_base))
+                l_drop = l_drop_end - l_pin
+                if l_drop <= 0:
+                    continue
+                k_parts = [old_k[:, :, :l_pin, :]] if l_pin > 0 else []
+                v_parts = [old_v[:, :, :l_pin, :]] if l_pin > 0 else []
+                if l_drop_end < l_base:
+                    ltype = "sliding_attention" if hasattr(layer_obj, "sliding_window") else "full_attention"
+                    k_tail = shift_key_forward(
+                        old_k[:, :, l_drop_end:, :],
+                        -l_drop,
+                        rotary_emb,
+                        start_pos=l_drop_end,
+                        layer_type=ltype,
+                    )
+                    k_parts.append(k_tail)
+                    v_parts.append(old_v[:, :, l_drop_end:, :])
+                layer_obj.keys = torch.cat(k_parts, dim=2) if k_parts else old_k[:, :, :0, :]
+                layer_obj.values = torch.cat(v_parts, dim=2) if v_parts else old_v[:, :, :0, :]
+                new_attn_len = int(layer_obj.keys.shape[2])
+
+        self._set_cache_attn_len(out, new_attn_len)
         return out
 
 
