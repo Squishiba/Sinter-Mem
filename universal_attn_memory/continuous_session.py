@@ -80,7 +80,8 @@ class ContinuousSessionConfig:
     recall_margin: float = 0.22
     recall_min_secondary_cos: float = 0.38
     use_heat_weighting: bool = True
-    # Zero-LLM 2-Hop Bridge Expansion & Chronological Neighbor Stitching (0 extra RAM/VRAM)
+    # Zero-LLM Memory Engram Table + 2-Hop Bridge Expansion & Chronological Neighbor Stitching
+    enable_engram_recall: bool = True
     enable_two_hop_recall: bool = True
     two_hop_bridge_terms: int = 6
     two_hop_candidate_k: int = 10
@@ -272,6 +273,7 @@ class ContinuousSinterSession:
         session_config: ContinuousSessionConfig | None = None,
         device: str | torch.device = "cpu",
         distill_turn_fn: Callable[[str, str], str | None] | None = None,
+        reranker: Any = None,
     ) -> "ContinuousSinterSession":
         """Open an existing persistent pad directory (restoring latest SHA-256 snapshot + rolling window) or start fresh."""
         pdir = Path(pad_dir)
@@ -286,6 +288,7 @@ class ContinuousSinterSession:
                 session_config=session_config,
                 device=device,
                 distill_turn_fn=distill_turn_fn,
+                reranker=reranker,
             )
             sess._load_window_sidecar(rec.version)
             return sess
@@ -296,6 +299,7 @@ class ContinuousSinterSession:
             session_config=session_config,
             device=device,
             distill_turn_fn=distill_turn_fn,
+            reranker=reranker,
         )
 
     def _window_sidecar_path(self, version: int) -> Path | None:
@@ -574,7 +578,7 @@ class ContinuousSinterSession:
             )
             rr_cache: dict[str, float] = {}
             cands = stage1.exact_anchors
-            if cands and (self.cfg.enable_two_hop_recall or self.cfg.enable_neighbor_expansion):
+            if cands and (self.cfg.enable_engram_recall or self.cfg.enable_two_hop_recall or self.cfg.enable_neighbor_expansion):
                 cands = _expand_two_hop_and_neighbors(
                     self.pad,
                     self.encoder,
@@ -582,6 +586,7 @@ class ContinuousSinterSession:
                     query,
                     cands,
                     reranker=self.reranker,
+                    enable_engram=self.cfg.enable_engram_recall,
                     enable_two_hop=self.cfg.enable_two_hop_recall,
                     bridge_terms_k=self.cfg.two_hop_bridge_terms,
                     hop2_top_k=self.cfg.two_hop_candidate_k,
@@ -640,7 +645,7 @@ class ContinuousSinterSession:
             if not stage1.exact_anchors:
                 return stage1
             cands = stage1.exact_anchors
-            if self.cfg.enable_two_hop_recall:
+            if self.cfg.enable_engram_recall or self.cfg.enable_two_hop_recall:
                 cands = _expand_two_hop_and_neighbors(
                     self.pad,
                     self.encoder,
@@ -648,7 +653,8 @@ class ContinuousSinterSession:
                     query,
                     cands,
                     reranker=None,
-                    enable_two_hop=True,
+                    enable_engram=self.cfg.enable_engram_recall,
+                    enable_two_hop=self.cfg.enable_two_hop_recall,
                     bridge_terms_k=self.cfg.two_hop_bridge_terms,
                     hop2_top_k=self.cfg.two_hop_candidate_k,
                     hop2_min_cos=eff_min_cos,
@@ -1217,6 +1223,7 @@ def _expand_two_hop_and_neighbors(
     stage1_hits: list[dict[str, Any]],
     *,
     reranker: Any = None,
+    enable_engram: bool = True,
     enable_two_hop: bool = True,
     bridge_terms_k: int = 6,
     hop2_top_k: int = 10,
@@ -1228,10 +1235,12 @@ def _expand_two_hop_and_neighbors(
     rerank_min_logit: float = -0.5,
     rerank_score_cache: dict[str, float] | None = None,
 ) -> list[dict[str, Any]]:
-    """Zero-LLM 2-Hop IDF Bridge Expansion + Chronological Neighbor Candidate Pool Expansion.
+    """O(1) Memory Engram Expansion + Zero-LLM 2-Hop Bridge + Chronological Neighbor Expansion.
 
     Strictly idle-safe: if Stage-1 returns no candidates (or all seed logits are clearly
     irrelevant under the Cross-Encoder), skips expansion with zero extra work and zero FPR.
+    When the Engram table already supplies O(1) co-occurrence bridges under a reranker, skips
+    the redundant second embedding pass (faster & avoids candidate-pool dilution!).
     """
     if not stage1_hits or len(pad.exact_anchors) < 2:
         return list(stage1_hits)
@@ -1243,21 +1252,94 @@ def _expand_two_hop_and_neighbors(
 
     cand_map: dict[str, dict[str, Any]] = {str(h["anchor_id"]): dict(h) for h in stage1_hits}
 
-    # 1. Zero-LLM 2-Hop Bridge Expansion (IDF-ranked non-query tokens from the best seed hit)
-    if enable_two_hop and bridge_terms_k > 0:
-        best_seed = stage1_hits[0]
-        if reranker is not None:
-            seed_pool = stage1_hits[: min(8, len(stage1_hits))]
-            seed_logits = reranker.score(query, [str(h.get("text") or "") for h in seed_pool])
-            if rerank_score_cache is not None:
-                for sh, lg in zip(seed_pool, seed_logits):
-                    rerank_score_cache[str(sh["anchor_id"])] = float(lg)
-            best_i = max(range(len(seed_logits)), key=lambda i: float(seed_logits[i]))
-            # Idle-turn guard: if even the best Stage-1 seed is clearly irrelevant, skip 2-hop!
-            if float(seed_logits[best_i]) < float(rerank_min_logit) - 1.0:
+    # 0. Idle-turn Cross-Encoder guard before any expansion work
+    best_seed = stage1_hits[0]
+    if reranker is not None:
+        seed_pool = stage1_hits[: min(8, len(stage1_hits))]
+        seed_logits = reranker.score(query, [str(h.get("text") or "") for h in seed_pool])
+        if rerank_score_cache is not None:
+            for sh, lg in zip(seed_pool, seed_logits):
+                rerank_score_cache[str(sh["anchor_id"])] = float(lg)
+        best_i = max(range(len(seed_logits)), key=lambda i: float(seed_logits[i]))
+        if float(seed_logits[best_i]) < float(rerank_min_logit) - 1.0:
+            # Check if Engram has a razor-sharp exact identifier hit missed by Stage-1 top-8;
+            # otherwise short-circuit cleanly on idle turns with 0 extra work!
+            if not (enable_engram and getattr(pad, "engram", None) is not None and pad.engram.has_any_hit(query)):
                 return list(stage1_hits)
             best_seed = seed_pool[best_i]
+            # Still bail if even direct Engram hits are empty
+            eg_probe = pad.engram.lookup(query, top_k=8, use_heat_weighting=use_heat_weighting, include_co_bridges=False)
+            if not eg_probe["direct_scores"]:
+                return list(stage1_hits)
+        else:
+            best_seed = seed_pool[best_i]
 
+    # 1. O(1) Memory Engram Table lookup: exact n-grams + co-occurrence bridges + diverse entity profile
+    engram_supplied_bridges = False
+    eg_tbl = getattr(pad, "engram", None)
+    if enable_engram and eg_tbl is not None and eg_tbl.total_docs > 0:
+        eg = eg_tbl.lookup(
+            query,
+            top_k=16,
+            use_heat_weighting=use_heat_weighting,
+            include_co_bridges=True,
+            max_bridge_hops=8,
+        )
+        # 1a. Exact 1/2/3-gram direct hits
+        for aid, esc in list(eg["direct_scores"].items())[:14]:
+            idx_a = id_to_idx.get(aid)
+            if idx_a is None:
+                continue
+            if aid in cand_map:
+                cand_map[aid]["score"] = round(min(1.0, float(cand_map[aid].get("score", 0.0)) + 0.18 * float(esc)), 4)
+                cand_map[aid]["eff_score"] = round(
+                    min(1.0, float(cand_map[aid].get("eff_score", 0.0)) + 0.14 * float(esc)), 4
+                )
+            elif reranker is not None:
+                h_eg = _anchor_to_hit_dict(
+                    pad.exact_anchors[idx_a],
+                    score=0.55 * float(esc),
+                    eff_score=0.55 * float(esc),
+                )
+                h_eg["engram_direct"] = True
+                cand_map[aid] = h_eg
+
+        # 1b. O(1) Co-occurrence bridge hits (multi-hop without a second embedder pass!)
+        if eg["bridge_scores"] and reranker is not None:
+            added_b = 0
+            for aid, bsc in list(eg["bridge_scores"].items())[:8]:
+                idx_a = id_to_idx.get(aid)
+                if idx_a is None or aid in cand_map:
+                    continue
+                h_br = _anchor_to_hit_dict(
+                    pad.exact_anchors[idx_a],
+                    score=0.45 * float(bsc),
+                    eff_score=0.45 * float(bsc),
+                )
+                h_br["hop"] = 2
+                h_br["engram_bridge"] = True
+                cand_map[aid] = h_br
+                added_b += 1
+            if added_b > 0:
+                engram_supplied_bridges = True
+
+        # 1c. Diversity-aware entity profile anchors (spread across sessions/threads!)
+        if eg["entity_profile_anchors"] and reranker is not None:
+            for aid in eg["entity_profile_anchors"][:6]:
+                idx_a = id_to_idx.get(aid)
+                if idx_a is None or aid in cand_map:
+                    continue
+                h_ep = _anchor_to_hit_dict(
+                    pad.exact_anchors[idx_a],
+                    score=0.35,
+                    eff_score=0.35,
+                )
+                h_ep["engram_profile"] = True
+                cand_map[aid] = h_ep
+
+    # 2. Dense 2-Hop Bridge Expansion (runs when no reranker, or as fallback when Engram had no co-occurrence bridges)
+    run_dense_2hop = enable_two_hop and bridge_terms_k > 0 and (reranker is None or not engram_supplied_bridges)
+    if run_dense_2hop:
         n_docs = len(pad.exact_anchors)
         df: dict[str, int] = {}
         for anc in pad.exact_anchors:
@@ -1308,7 +1390,7 @@ def _expand_two_hop_and_neighbors(
                     hc["hop"] = 2
                     cand_map[aid2] = hc
 
-    # 2. Chronological Neighbor Pool Expansion (adjacent dialogue turns within same thread/session)
+    # 3. Chronological Neighbor Pool Expansion (adjacent dialogue turns within same thread/session)
     if enable_neighbor_expansion and neighbor_seed_limit > 0:
         n_anc = len(pad.exact_anchors)
         for h in list(cand_map.values())[: int(neighbor_seed_limit)]:
@@ -2958,7 +3040,7 @@ class ContinuousModeController:
                 )
                 max_avail = max(max_avail, float(rr.availability) * min(1.0, cweight))
                 core_hits = rr.exact_anchors
-                if core_hits and (cs.cfg.enable_two_hop_recall or (use_reranker and cs.cfg.enable_neighbor_expansion)):
+                if core_hits and (cs.cfg.enable_engram_recall or cs.cfg.enable_two_hop_recall or (use_reranker and cs.cfg.enable_neighbor_expansion)):
                     c_cache: dict[str, float] = {}
                     core_hits = _expand_two_hop_and_neighbors(
                         cs.pad,
@@ -2967,6 +3049,7 @@ class ContinuousModeController:
                         user_text,
                         core_hits,
                         reranker=(self.reranker if use_reranker else None),
+                        enable_engram=cs.cfg.enable_engram_recall,
                         enable_two_hop=cs.cfg.enable_two_hop_recall,
                         bridge_terms_k=cs.cfg.two_hop_bridge_terms,
                         hop2_top_k=cs.cfg.two_hop_candidate_k,

@@ -38,6 +38,7 @@ from torch import nn
 from torch.nn import functional as F
 
 from .canonical_bridge import CanonicalSpec, VersionedPadCheckpointStore
+from .memory_engram import EngramConfig, MemoryEngramTable
 
 _PAD_TOK_RE = re.compile(r"[a-z0-9]+")
 _PAD_PREFIX_RE = re.compile(r"^(\[[^\]]+\]\s*)?([A-Z][A-Za-z0-9_-]{1,24}:\s*)")
@@ -142,6 +143,8 @@ class PadConfig:
     anchor_heat_floor: float = 0.02
     anchor_supersede_cos: float = 0.95
     consolidate_recall_threshold: int = 3
+    # Tier 5: O(1) Hard-Capped Memory Engram Table (exact n-grams + co-occurrence bridges)
+    engram_max_slots: int = 8192
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -312,6 +315,16 @@ class PersistentMoEWeightPad(nn.Module):
         # Tier 4: Dual-Mode Exact Anchor Sidecar (crisp verbatim strings keyed in Z)
         self.exact_anchors: list[dict[str, Any]] = []
 
+        # Tier 5: O(1) Hard-Capped Memory Engram Table (exact n-grams + diverse entity slots + co-occurrence bridges)
+        self.engram = MemoryEngramTable(
+            EngramConfig(
+                max_slots=self.cfg.engram_max_slots,
+                heat_decay=self.cfg.bank_heat_decay,
+                heat_floor=self.cfg.anchor_heat_floor,
+                reheat_boost=self.cfg.bank_reheat_boost,
+            )
+        )
+
     @property
     def num_banks(self) -> int:
         return len(self.banks)
@@ -357,6 +370,7 @@ class PersistentMoEWeightPad(nn.Module):
                     h = float(anc.get("heat", 1.0))
                     rate = core_decay if anc.get("core", False) else decay
                     anc["heat"] = max(floor, h * rate)
+            self.engram.step_time_decay()
 
     def _make_anchor_id(self, text: str, turn: int) -> str:
         digest = hashlib.sha256(f"{turn}:{text}".encode("utf-8")).hexdigest()[:12]
@@ -535,6 +549,17 @@ class PersistentMoEWeightPad(nn.Module):
                 )
                 written_anchor_id = aid
 
+            # 5. Tier 5 (O(1) Memory Engram Table): index exact n-grams, entity diversity & co-occurrence bridges
+            if written_anchor_id:
+                self.engram.write(
+                    written_anchor_id,
+                    exact_fact_text,
+                    turn=turn,
+                    heat=(1.0 if (pinned or (replaced and best_anc and best_anc.get("pinned"))) else eff_heat),
+                    pinned=bool(pinned or (replaced and best_anc and best_anc.get("pinned"))),
+                    meta=(merged_meta if replaced else (exact_fact_meta or {})),
+                )
+
         return {
             "turn": turn,
             "bank_id": chosen_id,
@@ -625,10 +650,26 @@ class PersistentMoEWeightPad(nn.Module):
                     dense_cos = whole_cos
                 dense_scores.append(dense_cos)
 
-            # Query-normalized stemmed BM25 (whole-turn + sentence-level max) — bounded in [0, 1] & idle-safe!
+            # Query-normalized lexical matching: O(1) Memory Engram Table at scale (>256 anchors),
+            # or exact sentence-level stemmed BM25 on compact pads (both bounded in [0, 1] & idle-safe!)
             bm_scores = [0.0] * n_anc
             use_lex = bool(query_text and query_text.strip() and exact_lexical_weight > 0.0)
-            if use_lex:
+            if use_lex and n_anc > 256 and self.engram.total_docs > 0:
+                eg_res = self.engram.lookup(
+                    str(query_text),
+                    top_k=max(exact_top_k * 3, 48),
+                    use_heat_weighting=exact_use_heat_weighting,
+                    include_co_bridges=False,
+                )
+                direct_eg = eg_res["direct_scores"]
+                if direct_eg:
+                    for idx_a, anc in enumerate(self.exact_anchors):
+                        aid_a = str(anc["anchor_id"])
+                        if aid_a in direct_eg:
+                            bm_scores[idx_a] = float(direct_eg[aid_a])
+                else:
+                    use_lex = False
+            elif use_lex:
                 q_toks = list(dict.fromkeys(_pad_tokenize(str(query_text))))
                 if q_toks:
                     doc_toks_list: list[list[str]] = []
@@ -726,6 +767,7 @@ class PersistentMoEWeightPad(nn.Module):
                         anc["heat"] = 1.0
                     else:
                         anc["heat"] = min(1.0, heat_before + float(self.cfg.bank_reheat_boost))
+                    self.engram.reheat_anchor(str(anc["anchor_id"]), pinned=bool(anc.get("pinned", False)))
                     if (
                         not anc.get("core", False)
                         and int(anc["recall_count"]) >= int(self.cfg.consolidate_recall_threshold)
@@ -797,6 +839,7 @@ class PersistentMoEWeightPad(nn.Module):
                 anc["heat"] = 1.0
             else:
                 anc["heat"] = min(1.0, heat_before + float(self.cfg.bank_reheat_boost))
+            self.engram.reheat_anchor(aid, pinned=bool(anc.get("pinned", False)))
             if (
                 not anc.get("core", False)
                 and int(anc["recall_count"]) >= int(self.cfg.consolidate_recall_threshold)
@@ -824,16 +867,20 @@ class PersistentMoEWeightPad(nn.Module):
                 if pinned:
                     anc["heat"] = 1.0
                     anc["core"] = True
+                    self.engram.reheat_anchor(anchor_id, pinned=True)
                 return True
         return False
 
     def forget_anchor(self, anchor_id: str) -> bool:
-        """Remove an anchor from the active sidecar by ID."""
+        """Remove an anchor from the active sidecar and Engram table by ID."""
         before = len(self.exact_anchors)
         self.exact_anchors = [
             a for a in self.exact_anchors if self._normalize_anchor_fields(a)["anchor_id"] != anchor_id
         ]
-        return len(self.exact_anchors) < before
+        if len(self.exact_anchors) < before:
+            self.engram.remove_anchor(anchor_id)
+            return True
+        return False
 
     def status_summary(self) -> dict[str, Any]:
         """Return live telemetry on pad turn counter, MoE banks, heat distribution, and supersessions."""
@@ -865,6 +912,7 @@ class PersistentMoEWeightPad(nn.Module):
             "superseded_revisions": superseded_n,
             "mean_anchor_heat": round(sum(heats) / len(heats), 4) if heats else 0.0,
             "slow_writes": int(self.slow_bank.write_count.item()),
+            "engram": self.engram.status_summary(),
         }
 
     def save_checkpoint(
@@ -895,6 +943,7 @@ class PersistentMoEWeightPad(nn.Module):
             "num_banks": len(self.banks),
             "state_dict": compact_sd,
             "exact_anchors": compact_anchors,
+            "engram": self.engram.export_state(),
         }
         return store.save_snapshot(payload, tag=tag, metrics=metrics)
 
@@ -931,5 +980,9 @@ class PersistentMoEWeightPad(nn.Module):
                 a_copy["sub_key_vecs"] = skv.float()
             restored_anchors.append(a_copy)
         pad.exact_anchors = restored_anchors
+        if isinstance(payload.get("engram"), dict):
+            pad.engram = MemoryEngramTable.from_state(payload["engram"])
+        elif restored_anchors:
+            pad.engram.rebuild_from_anchors(restored_anchors)
         pad.to(device)
         return rec, pad

@@ -69,6 +69,11 @@ from .continuous_session import (
     format_continuous_wire_response,
     parse_continuous_command,
 )
+from .memory_engram import (
+    EngramConfig,
+    MemoryEngramTable,
+    extract_engram_ngrams,
+)
 from .moe_weight_pad import (
     NeuralMemoryBank,
     PadConfig,
@@ -416,7 +421,10 @@ __all__ = [
     "discover_hf_layers",
     "dump_example_toml",
     "dump_skill_md",
+    "EngramConfig",
+    "MemoryEngramTable",
     "export_sinter_bin",
+    "extract_engram_ngrams",
     "extract_latest_turn_windows",
     "extract_prompt_feature",
     "extract_window_features",
